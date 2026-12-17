@@ -182,20 +182,31 @@ public static class ThemedMenu
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             if (string.IsNullOrEmpty(e.Text)) return;
-            TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, TextColor(e.Item), e.TextFormat);
+            // ToolStrip's text rectangle follows the content padding, which can leave the label
+            // sitting high in rows with image/check slots. Center it against the full row while
+            // keeping the layout-provided horizontal bounds and alignment.
+            var textBounds = e.TextRectangle;
+            textBounds.Y = 0;
+            textBounds.Height = e.Item.Height;
+            var format = (e.TextFormat & ~TextFormatFlags.Bottom) | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+            TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, textBounds, TextColor(e.Item), format);
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
         {
-            // a small chevron sized from the line, so it follows the scale like the text does
-            var r = e.ArrowRectangle;
+            // The native arrow slot can be narrower than the chevron at high DPI.
+            // Leave a quarter-row gap between its tip and the highlight's right edge.
             var it = e.Item;
-            float h = Math.Max(6f, (it?.Height ?? r.Height) * 0.34f), w = h * 0.5f;
-            float cx = r.Left + r.Width / 2f, cy = r.Top + r.Height / 2f;
+            int rowHeight = it?.Height ?? e.ArrowRectangle.Height;
+            float h = Math.Max(6f, rowHeight * 0.34f), w = h * 0.5f;
+            float stroke = Math.Max(1.4f, h / 6f);
+            float right = (it?.Width ?? e.ArrowRectangle.Right) - Math.Max(2, rowHeight / 10) - 1;
+            float cx = right - rowHeight * 0.25f - (w + stroke) / 2f;
+            float cy = rowHeight / 2f;
             var g = e.Graphics;
             var old = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var p = new Pen(it is { Enabled: false } ? Theme.Faint : Theme.Muted, Math.Max(1.4f, h / 6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var p = new Pen(it is { Enabled: false } ? Theme.Faint : Theme.Muted, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                 g.DrawLines(p, new[] { new PointF(cx - w / 2, cy - h / 2), new PointF(cx + w / 2, cy), new PointF(cx - w / 2, cy + h / 2) });
             g.SmoothingMode = old;
         }
