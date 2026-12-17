@@ -189,6 +189,8 @@ internal static class Program
             Test("Fan Curve page navigation, unsupported-device scheduler and rendering", PageTest);
             Test("context menus render dark/light surfaces, states and nested menus", ContextMenuTest);
             Test("Cross-Cooling saves enable/options to disk and restores after restart", CoolingPersistenceTest);
+            Test("all advanced mixing controls accept input under every algorithm and persist", AdvancedControlsTest);
+            Test("Cross-Cooling follows all app profiles and migrates normalized weights", CoolingProfileTest);
             Console.WriteLine($"{_passed} tests passed. No physical hardware writes were performed.");
             return 0;
         }
@@ -347,6 +349,152 @@ internal static class Program
             var h = new FakeHardware { FailRead = true }; using var c = new CrossCoolingController(h, 150);
             c.Configure(new(), true); c.Tick(Epoch); Check(!c.Status.Enabled && h.Applies == 0 && h.Restores == 0, "off writes");
         });
+    }
+
+    private static void AdvancedControlsTest()
+    {
+        Lang.Set("en");
+        var app = new AppSettings(); app.EnsureDefaults();
+        int saves = 0;
+        var d = Activator.CreateInstance<MainDeps>();
+        void Set(string name, object value) => typeof(MainDeps).GetProperty(name)!.SetValue(d, value);
+        ProfileId current = ProfileId.Balanced;
+        Set("Settings", app); Set("Current", (Func<ProfileId>)(() => current));
+        Set("SaveSettings", (Action)(() => { saves++; app.Save(); }));
+        using var host = new Form { Size = new Size(1000, 1100), ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
+        using var panel = new CrossCoolingPanel(d, () => null, () => default) { Dock = DockStyle.Fill };
+        host.Controls.Add(panel); host.Show();
+        static IEnumerable<Control> Children(Control root) => root.Controls.Cast<Control>()
+            .SelectMany(c => new[] { c }.Concat(Children(c)));
+        T Field<T>(string name) => (T)typeof(CrossCoolingPanel).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(panel)!;
+        Slider SliderFor(string key) => Children(panel).OfType<Slider>().Single(s => s.AccessibleName == Lang.T(key));
+        static void Input(Control control, string method, EventArgs args)
+        {
+            Check(control.Enabled && control.Visible, "input control disabled or hidden");
+            control.GetType().GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, new object[] { args });
+        }
+        static void Key(Control control, Keys key) => Input(control, "OnKeyDown", new KeyEventArgs(key));
+        var algorithm = Field<ThemedComboBox>("_algorithm");
+        var weights = Field<ThemedComboBox>("_weights");
+        Children(panel).OfType<Button>().Single(b => b.Text == Lang.T("cc_advanced")).PerformClick();
+        foreach (bool dark in new[] { true, false })
+        foreach (var mix in Enum.GetValues<CoolingMix>())
+        {
+            Theme.Set(dark); panel.Rebuild();
+            Key(algorithm, Keys.Home);
+            for (int i = 0; i < (int)mix; i++) Key(algorithm, Keys.Down);
+            Check(app.CrossCooling.Algorithm == mix, "algorithm selection");
+            Key(weights, Keys.Home);
+            Check(app.CrossCooling.CpuWeight == 75 && app.CrossCooling.GpuWeight == 25, "CPU priority preset");
+            Key(weights, Keys.Down);
+            Check(app.CrossCooling.CpuWeight == 25 && app.CrossCooling.GpuWeight == 75, "GPU priority preset");
+            Key(weights, Keys.Down);
+            Check(app.CrossCooling.CpuWeight == 50 && app.CrossCooling.GpuWeight == 50, "balanced preset");
+            Key(weights, Keys.End);
+            Check(weights.SelectedIndex == 3, "custom preset");
+            Check(AppSettings.Load().CrossCooling.CustomWeights, "Custom selection not persisted");
+            var cpu = SliderFor("cc_cpu_weight"); var gpu = SliderFor("cc_gpu_weight");
+            int before = saves;
+            Input(cpu, "OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 0, 0, 120));
+            Check(app.CrossCooling.CpuWeight == 51 && gpu.Value == 49 && saves == before + 1, "CPU wheel edit must save once and move GPU");
+            Key(gpu, Keys.Left);
+            Check(app.CrossCooling.GpuWeight == 48 && cpu.Value == 52 && weights.SelectedIndex == 3, "GPU keyboard edit must move CPU");
+            Input(cpu, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, cpu.Width / 3, cpu.Height / 2, 0));
+            int first = app.CrossCooling.CpuWeight;
+            Input(cpu, "OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, cpu.Width * 2 / 3, cpu.Height / 2, 0));
+            Input(cpu, "OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, cpu.Width * 2 / 3, cpu.Height / 2, 0));
+            Check(first != app.CrossCooling.CpuWeight && !cpu.IsDisposed, "CPU drag stopped working");
+            Key(cpu, Keys.Home);
+            Check(cpu.Value == 0 && gpu.Value == 100, "CPU minimum must set GPU maximum");
+            before = saves;
+            Key(gpu, Keys.Home);
+            Check(gpu.Value == 0 && cpu.Value == 100 && app.CrossCooling.CpuWeight == 100 && saves == before + 1 && !gpu.IsDisposed,
+                "GPU minimum must set CPU maximum and save once");
+            Key(gpu, Keys.Right); Check(app.CrossCooling.GpuWeight == 1 && cpu.Value == 99, "linked sliders failed at endpoint");
+            var boost = SliderFor("cc_boost");
+            Key(boost, Keys.Home); Check(app.CrossCooling.BoostPercent == 0, "boost minimum");
+            Input(boost, "OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 0, 0, 120));
+            Check(app.CrossCooling.BoostPercent == 1, "boost wheel");
+            Key(boost, Keys.End); Key(boost, Keys.Left);
+            Check(app.CrossCooling.BoostPercent == 99, "boost keyboard");
+            Check(app.CrossCooling.Algorithm == mix && !app.CrossCooling.Enabled, "editing silently changed algorithm or activation");
+            Check(cpu.Value + gpu.Value == 100 && app.CrossCooling.CpuWeight + app.CrossCooling.GpuWeight == 100, "weights must total 100");
+            var loaded = AppSettings.Load();
+            Check(JsonSerializer.Serialize(loaded.CrossCooling) == JsonSerializer.Serialize(app.CrossCooling), "edited mixing options not persisted");
+            panel.Rebuild();
+            Check(weights.SelectedIndex == 3, "Custom selection lost on rebuild");
+            Check(SliderFor("cc_cpu_weight").Value == app.CrossCooling.CpuWeight &&
+                SliderFor("cc_gpu_weight").Value == app.CrossCooling.GpuWeight && SliderFor("cc_boost").Value == 99,
+                "edited values lost during rebuild");
+        }
+        // Previously prepared settings are used when their algorithm is selected.
+        Key(weights, Keys.Home);
+        var settings = app.CrossCooling.Clone(); settings.Mode = CrossCoolingMode.Both;
+        settings.Algorithm = CoolingMix.WeightedAverage;
+        Near(CrossCooling.Calculate(90, 30, 150, settings).Mixed, 75);
+        settings.Algorithm = CoolingMix.PriorityBoost;
+        Near(CrossCooling.Calculate(90, 30, 150, settings).GpuTarget, 89.4);
+        // A running app profile change must refresh both sliders without recreating the page.
+        current = ProfileId.Extreme; panel.UpdateStatus();
+        Check(SliderFor("cc_cpu_weight").Value == 50 && SliderFor("cc_gpu_weight").Value == 50, "new profile inherited old weights");
+        Key(SliderFor("cc_cpu_weight"), Keys.PageUp);
+        Check(app.CrossCooling.CpuWeight == 60 && SliderFor("cc_gpu_weight").Value == 40, "Extreme linked edit");
+        current = ProfileId.Balanced; panel.UpdateStatus();
+        Check(SliderFor("cc_cpu_weight").Value == 75 && SliderFor("cc_gpu_weight").Value == 25, "Balanced pair not restored");
+        current = ProfileId.Extreme; panel.UpdateStatus();
+        Check(SliderFor("cc_cpu_weight").Value == 60 && SliderFor("cc_gpu_weight").Value == 40, "Extreme pair not restored");
+        Children(panel).OfType<Button>().Single(b => b.Text == Lang.T("cc_reset")).PerformClick();
+        var reset = AppSettings.Load().CrossCooling;
+        Check(reset.Mode == CrossCoolingMode.Off && !reset.Enabled && reset.CpuWeight == 50 && reset.GpuWeight == 50 &&
+            reset.BoostPercent == 100 && reset.Algorithm == CoolingMix.Maximum && !reset.CustomWeights, "reset did not persist defaults");
+        Check(SliderFor("cc_cpu_weight").Enabled && SliderFor("cc_gpu_weight").Enabled && SliderFor("cc_boost").Enabled && weights.Enabled,
+            "reset disabled the controls again");
+        Theme.Set(false);
+    }
+
+    private static void CoolingProfileTest()
+    {
+        var settings = new CrossCoolingSettings { CpuWeight = 30, GpuWeight = 10, CustomWeights = true };
+        Check(settings.FollowProfile(ProfileId.Balanced), "legacy profile binding");
+        Check(settings.CpuWeight == 75 && settings.GpuWeight == 25 && settings.CustomWeights, "legacy ratio migration");
+        var values = new Dictionary<ProfileId, int>
+        {
+            [ProfileId.Silent] = 20, [ProfileId.Balanced] = 55,
+            [ProfileId.Extreme] = 80, [ProfileId.SuperBattery] = 35,
+        };
+        foreach (var (profile, cpu) in values)
+        {
+            settings.FollowProfile(profile); settings.SetCpuWeight(cpu);
+            Check(settings.CpuWeight + settings.GpuWeight == 100, "profile weight sum");
+        }
+        var cloned = settings.Clone(); cloned.FollowProfile(ProfileId.Silent); cloned.SetCpuWeight(1);
+        Check(settings.ProfileWeights["Silent"].CpuWeight == 20, "profile dictionary clone alias");
+        var app = new AppSettings { CrossCooling = settings }; app.EnsureDefaults(); app.Save();
+        var loaded = AppSettings.Load().CrossCooling;
+        foreach (var (profile, cpu) in values)
+        {
+            loaded.FollowProfile(profile);
+            Check(loaded.CpuWeight == cpu && loaded.GpuWeight == 100 - cpu && loaded.CustomWeights, "profile weights not restored: " + profile);
+            Check(!loaded.FollowProfile(profile), "same profile should not rebind");
+        }
+        // Every slider position has a valid complementary value, including both endpoints.
+        for (int cpu = 0; cpu <= 100; cpu++)
+        {
+            loaded.SetCpuWeight(cpu);
+            Check(loaded.CpuWeight == cpu && loaded.GpuWeight == 100 - cpu, "complement " + cpu);
+        }
+        var malformed = JsonSerializer.Deserialize<CrossCoolingSettings>("{\"CpuWeight\":0,\"GpuWeight\":0,\"ProfileWeights\":null}")!;
+        malformed.Normalize(); malformed.FollowProfile(ProfileId.Extreme);
+        Check(malformed.CpuWeight == 50 && malformed.GpuWeight == 50, "malformed migration");
+        // All algorithms use the selected app profile's pair without changing control mode or gates.
+        var h = new FakeHardware(); using var controller = new CrossCoolingController(h, 150);
+        loaded.Mode = CrossCoolingMode.Both; loaded.Algorithm = CoolingMix.WeightedAverage;
+        loaded.FollowProfile(ProfileId.Balanced); controller.Configure(loaded, true); controller.Tick(Epoch);
+        Near(controller.Status.Demand!.Value.Mixed, 63);
+        controller.Suspend(); loaded.FollowProfile(ProfileId.Extreme); controller.Configure(loaded, true);
+        controller.Resume(); h.Time = Epoch.AddSeconds(5); controller.Tick(h.Time);
+        Near(controller.Status.Demand!.Value.Mixed, 78);
     }
 
     private static void CoolingPersistenceTest()

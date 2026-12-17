@@ -2409,6 +2409,11 @@ public sealed class TrayContext : ApplicationContext
 
     private void UpdateUi(ProfileId id)
     {
+        if (_settings.CrossCooling.FollowProfile(id))
+        {
+            _settings.Save();
+            if (_cooling?.Status.Enabled == true) _cooling.Configure(_settings.CrossCooling, true);
+        }
         TrayIconFactory.Style = _settings.IconStyle;   // follow the Settings icon-style choice
         if (Taskbar.WriteIcons(_settings)) RebuildJumpList();   // a new style or profile colour reaches the pin and the list
         _osd.HoldSeconds = _settings.OsdSeconds;       // follow the OSD display-time choice
@@ -3029,6 +3034,7 @@ public sealed class TrayContext : ApplicationContext
     {
         try
         {
+            if (_settings.CrossCooling.FollowProfile(_current)) _settings.Save();
             if (!enabled)
             {
                 _cooling?.Configure(_settings.CrossCooling, false);

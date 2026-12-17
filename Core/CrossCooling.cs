@@ -4,6 +4,7 @@ namespace GhostDeck;
 
 public enum CrossCoolingMode { Off, CpuToGpu, GpuToCpu, Both }
 public enum CoolingMix { Maximum, Average, WeightedAverage, PriorityBoost }
+public sealed record CoolingWeights(int CpuWeight = 50, int GpuWeight = 50, bool CustomWeights = false);
 
 /// <summary>Portable cooling preferences, including the user's saved activation choice.</summary>
 public sealed class CrossCoolingSettings
@@ -13,6 +14,10 @@ public sealed class CrossCoolingSettings
     public CoolingMix Algorithm { get; set; }
     public int CpuWeight { get; set; } = 50;
     public int GpuWeight { get; set; } = 50;
+    // Custom may intentionally use the same numbers as a named preset.
+    public bool CustomWeights { get; set; }
+    public ProfileId? WeightProfile { get; set; }
+    public Dictionary<string, CoolingWeights> ProfileWeights { get; set; } = new();
     public int BoostPercent { get; set; } = 100;
     public int SamplingSeconds { get; set; } = 2;
     public int UpdateSeconds { get; set; } = 5;
@@ -26,6 +31,8 @@ public sealed class CrossCoolingSettings
     public CrossCoolingSettings Clone() => new()
     {
         Enabled = Enabled, Mode = Mode, Algorithm = Algorithm, CpuWeight = CpuWeight, GpuWeight = GpuWeight,
+        CustomWeights = CustomWeights,
+        WeightProfile = WeightProfile, ProfileWeights = ProfileWeights == null ? new() : new(ProfileWeights),
         BoostPercent = BoostPercent, SamplingSeconds = SamplingSeconds, UpdateSeconds = UpdateSeconds,
         Threshold = Threshold, IncreaseHysteresis = IncreaseHysteresis, DecreaseHysteresis = DecreaseHysteresis,
         DecreaseStep = DecreaseStep, Smoothing = Smoothing, Extra = Extra == null ? null : new(Extra),
@@ -36,8 +43,16 @@ public sealed class CrossCoolingSettings
         if (!Enum.IsDefined(Mode)) Mode = CrossCoolingMode.Off;
         if (Mode == CrossCoolingMode.Off) Enabled = false;
         if (!Enum.IsDefined(Algorithm)) Algorithm = CoolingMix.Maximum;
-        CpuWeight = Math.Clamp(CpuWeight, 0, 100); GpuWeight = Math.Clamp(GpuWeight, 0, 100);
-        if (CpuWeight + GpuWeight == 0) { CpuWeight = 50; GpuWeight = 50; }
+        (CpuWeight, GpuWeight) = NormalizeWeights(CpuWeight, GpuWeight);
+        ProfileWeights ??= new();
+        foreach (var key in ProfileWeights.Keys.ToArray())
+        {
+            var saved = ProfileWeights[key] ?? new();
+            var (cpu, gpu) = NormalizeWeights(saved.CpuWeight, saved.GpuWeight);
+            ProfileWeights[key] = new(cpu, gpu, saved.CustomWeights);
+        }
+        if (WeightProfile is { } profile && !Enum.IsDefined(profile)) WeightProfile = null;
+        RememberWeights();
         BoostPercent = Math.Clamp(BoostPercent, 0, 100);
         SamplingSeconds = Math.Clamp(SamplingSeconds, 1, 10);
         UpdateSeconds = Math.Clamp(UpdateSeconds, 5, 60);
@@ -45,6 +60,43 @@ public sealed class CrossCoolingSettings
         IncreaseHysteresis = Math.Clamp(IncreaseHysteresis, 0, 10);
         DecreaseHysteresis = Math.Clamp(DecreaseHysteresis, 0, 20);
         DecreaseStep = Math.Clamp(DecreaseStep, 1, 20);
+    }
+
+    private static (int cpu, int gpu) NormalizeWeights(int cpu, int gpu)
+    {
+        cpu = Math.Clamp(cpu, 0, 100); gpu = Math.Clamp(gpu, 0, 100);
+        if (cpu + gpu == 0) return (50, 50);
+        cpu = (int)Math.Round(100.0 * cpu / (cpu + gpu), MidpointRounding.AwayFromZero);
+        return (cpu, 100 - cpu);
+    }
+
+    public void SetCpuWeight(int value)
+    {
+        CpuWeight = Math.Clamp(value, 0, 100); GpuWeight = 100 - CpuWeight;
+        CustomWeights = true;
+        RememberWeights();
+    }
+
+    private void RememberWeights()
+    {
+        ProfileWeights ??= new();
+        if (WeightProfile is { } profile)
+            ProfileWeights[profile.ToString()] = new(CpuWeight, GpuWeight, CustomWeights);
+    }
+
+    /// <summary>Restore the active app profile's pair, preserving older single-pair settings once.</summary>
+    public bool FollowProfile(ProfileId profile)
+    {
+        if (!Enum.IsDefined(profile)) throw new ArgumentOutOfRangeException(nameof(profile));
+        Normalize();
+        if (WeightProfile == profile) return false;
+        bool migrate = WeightProfile == null && ProfileWeights.Count == 0;
+        var weights = ProfileWeights.GetValueOrDefault(profile.ToString()) ??
+            (migrate ? new(CpuWeight, GpuWeight, CustomWeights) : new CoolingWeights());
+        WeightProfile = profile;
+        CpuWeight = weights.CpuWeight; GpuWeight = weights.GpuWeight; CustomWeights = weights.CustomWeights;
+        RememberWeights();
+        return true;
     }
 }
 

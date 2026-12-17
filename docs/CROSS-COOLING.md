@@ -31,10 +31,27 @@ Temperatures are converted independently with `CurveModel.SpeedAt`:
 | Priority Boost | Per selected fan: Own + B × max(0, Other - Own) |
 
 Priority Boost's displayed mixed reference is max(Dc, Dg); its targets apply B separately.
-Weights accept 0–100 and are normalized by their positive sum. CPU Priority = 75/25,
-GPU Priority = 25/75, Balanced = 50/50. The UI rejects 0/0; malformed saved weights recover
-to Balanced. Targets retain their own original-demand floor and the device's maximum,
+Weights accept 0–100 and always total 100. Moving CPU sets GPU to `100 - CPU`, and moving
+GPU sets CPU to `100 - GPU`, including 0/100 and 100/0. CPU Priority = 75/25,
+GPU Priority = 25/75, Balanced = 50/50. Older saved pairs are proportionally normalized;
+malformed 0/0 pairs recover to Balanced. Targets retain their own original-demand floor and the device's maximum,
 including 150% where specified.
+
+The weight preset, CPU/GPU weights and boost factor remain editable under every algorithm,
+including while Cross-Cooling is off. Edits are saved without switching algorithms or enabling
+control. Weights affect Weighted Average; the boost factor affects Priority Boost. Other
+algorithms retain those values for later use. Updating the complementary slider does not
+rebuild controls, interrupt the drag, or cause a second save.
+The Custom preset choice is saved too, even when its values match a named preset such as 50/50.
+
+Each app performance profile (Silent, Balanced, Extreme and Super Battery) remembers its own
+weight pair and Custom/preset choice. Changing the app profile through the tray, hotkeys,
+scenes, automation or external profile synchronization selects that profile's weights for
+the controller and updates the visible sliders. The weight-preset label identifies the active
+app profile. This works while the page is closed too. A previously unconfigured profile
+starts at 50/50; older single-pair settings are retained for the first active profile.
+The enabled state, algorithm and other Cross-Cooling options remain shared. Silent still
+pauses live control as required by the existing Advanced-mode restriction.
 
 Selected speed nodes become `max(originalNode, ceil(target))`. Temperature nodes remain
 unchanged; tables stay monotonic and never fall below the captured original table.

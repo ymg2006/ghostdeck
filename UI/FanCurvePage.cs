@@ -303,6 +303,11 @@ public sealed class FanCurvePage : ThemedPage
 
     // A live sample landed (UI thread): the mode byte drives the switch, the rest repaints
     // whichever view is showing. Cheap enough at 1.5 s - the page has no off-screen cache.
+    public override void LiveRefresh()
+    {
+        if (_cross.Visible) _cross.UpdateStatus();
+    }
+
     private void OnLiveSample()
     {
         _fanMode = _live.Sample.FanMode;

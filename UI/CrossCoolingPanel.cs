@@ -16,6 +16,7 @@ public sealed class CrossCoolingPanel : UserControl
     private readonly CheckItem _smooth = new("", false);
     private readonly Panel _advanced = new() { AutoSize = true, Dock = DockStyle.Top, Visible = false };
     private bool _sync;
+    private ProfileId? _shownProfile;
     private CrossCoolingMode _selected = CrossCoolingMode.Both;
     private CrossCoolingSettings Settings => _d.Settings.CrossCooling;
 
@@ -46,6 +47,7 @@ public sealed class CrossCoolingPanel : UserControl
         _weights.SelectedIndexChanged += (_, _) =>
         {
             if (_sync || _weights.SelectedIndex < 0) return;
+            Settings.CustomWeights = _weights.SelectedIndex == 3;
             (Settings.CpuWeight, Settings.GpuWeight) = _weights.SelectedIndex switch { 0 => (75, 25), 1 => (25, 75), 2 => (50, 50), _ => (Settings.CpuWeight, Settings.GpuWeight) };
             Save(); Rebuild();
         };
@@ -69,6 +71,9 @@ public sealed class CrossCoolingPanel : UserControl
         try
         {
             Settings.Normalize();
+            var profile = _d.Current();
+            if (Settings.FollowProfile(profile)) { _d.SaveSettings(); _d.ConfigureCooling(Settings.Enabled); }
+            _shownProfile = profile;
             if (Settings.Mode != CrossCoolingMode.Off) _selected = Settings.Mode;
             // Retain stateful controls; dispose the generated labels/sliders/buttons each rebuild.
             Control[] keep = { _enable, _mode, _algorithm, _weights, _smooth, _status, _values, _advanced, _graph };
@@ -93,13 +98,12 @@ public sealed class CrossCoolingPanel : UserControl
             advancedRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
             advancedRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
             _advanced.Controls.Add(advancedRows);
-            void Setting(string key, int min, int max, int val, Action<int> change, string suffix = "")
+            Slider Setting(string key, int min, int max, int val, Action<int> change, string suffix = "")
             {
                 var slider = new Slider(min, max, val, suffix: suffix) { Dock = DockStyle.Fill, AccessibleName = Lang.T(key) };
-                if (key is "cc_cpu_weight" or "cc_gpu_weight") slider.Enabled = Settings.Algorithm == CoolingMix.WeightedAverage;
-                if (key == "cc_boost") slider.Enabled = Settings.Algorithm == CoolingMix.PriorityBoost;
-                slider.ValueChanged += v => { change(v); Save(); };
+                slider.ValueChanged += v => { change(v); if (slider.Value == v) Save(); };
                 Row(advancedRows, TextLabel(key), slider);
+                return slider;
             }
             Setting("cc_sampling", 1, 10, Settings.SamplingSeconds, v => { Settings.SamplingSeconds = v; _timer.Interval = v * 1000; }, " s");
             Setting("cc_interval", 5, 60, Settings.UpdateSeconds, v => Settings.UpdateSeconds = v, " s");
@@ -109,18 +113,20 @@ public sealed class CrossCoolingPanel : UserControl
             Setting("cc_step", 1, 20, Settings.DecreaseStep, v => Settings.DecreaseStep = v, " pp");
             _smooth.Text = Lang.T("cc_smoothing"); _smooth.Checked = Settings.Smoothing;
             Row(advancedRows, _smooth, new Label { AutoSize = true });
-            int preset = (Settings.CpuWeight, Settings.GpuWeight) switch { (75, 25) => 0, (25, 75) => 1, (50, 50) => 2, _ => 3 };
+            int preset = Settings.CustomWeights ? 3 : (Settings.CpuWeight, Settings.GpuWeight) switch { (75, 25) => 0, (25, 75) => 1, (50, 50) => 2, _ => 3 };
             Fill(_weights, new[] { "cc_cpu_priority", "cc_gpu_priority", "cc_balanced", "cc_custom" }, preset);
-            Row(advancedRows, TextLabel("cc_weights"), _weights); _weights.Enabled = Settings.Algorithm == CoolingMix.WeightedAverage;
+            var weightLabel = TextLabel("cc_weights");
+            weightLabel.Text += " · " + Profiles.Get(profile).Label;
+            Row(advancedRows, weightLabel, _weights);
+            Slider? cpuWeight = null, gpuWeight = null;
             void Weight(bool cpu, int v)
             {
-                if ((cpu ? Settings.GpuWeight : Settings.CpuWeight) + v == 0) { Rebuild(); return; }
-                if (cpu) Settings.CpuWeight = v; else Settings.GpuWeight = v;
-                Save();
+                Settings.SetCpuWeight(cpu ? v : 100 - v);
+                (cpu ? gpuWeight : cpuWeight)!.Value = cpu ? Settings.GpuWeight : Settings.CpuWeight;
                 _sync = true; _weights.SelectedIndex = 3; _sync = false;
             }
-            Setting("cc_cpu_weight", 0, 100, Settings.CpuWeight, v => Weight(true, v), "%");
-            Setting("cc_gpu_weight", 0, 100, Settings.GpuWeight, v => Weight(false, v), "%");
+            cpuWeight = Setting("cc_cpu_weight", 0, 100, Settings.CpuWeight, v => Weight(true, v), "%");
+            gpuWeight = Setting("cc_gpu_weight", 0, 100, Settings.GpuWeight, v => Weight(false, v), "%");
             Setting("cc_boost", 0, 100, Settings.BoostPercent, v => Settings.BoostPercent = v, "%");
             var reset = new Button { Text = Lang.T("cc_reset"), AutoSize = true };
             Ui.StyleGhost(reset); reset.Click += (_, _) => { _d.Settings.CrossCooling = new(); Save(false); Rebuild(); };
@@ -153,6 +159,7 @@ public sealed class CrossCoolingPanel : UserControl
     public void UpdateStatus()
     {
         if (_sync || IsDisposed) return;
+        if (_shownProfile != _d.Current()) { Rebuild(); return; }
         var status = _d.CoolingStatus();
         _enable.Checked = status.Enabled;
         _status.Text = Lang.T(status.Key) + (status.Error.Length == 0 ? "" : "\n" + status.Error);

@@ -9,16 +9,17 @@ public sealed class OsdForm : Form
     private string _title = "";
     private string _sub = "";
     private Color _accent = Color.Gray;
-    private int _subY = 58;
+    private int _subY = 33;
     private List<string> _titleLines = new();
     private List<string> _subLines = new();
     private float _titleLineH, _subLineH;
 
     // Geometry at 100 % scaling, multiplied by the monitor's scale in S(): title and subtitle
-    // start in the same column, right margin 34. Fonts are in points and grow with the scale on
+    // start in the same column, right margin 14. Fonts are in points and grow with the scale on
     // their own, so every pixel value next to them has to grow too - a fixed 720 px cap with
     // a font at 125-150 % broke even a short title onto two lines.
-    private const int TextX = 64, RightMargin = 34, MinWidth = 440, MinHeight = 104, MaxWidth = 960;
+    private const int TextX = 40, RightMargin = 14, MinWidth = 280, MinHeight = 56, MaxWidth = 840;
+    private const float TitleFontSize = 12f, SubtitleFontSize = 8f;
     // Long messages wrap instead of stretching the toast across the screen: at most MaxWidth
     // (scaled) and never more than this share of the screen's width.
     private const float MaxScreenShare = 0.6f;
@@ -55,10 +56,10 @@ public sealed class OsdForm : Form
         TopMost = true;
         DoubleBuffered = true;
         BackColor = ColorTranslator.FromHtml("#16181D");
-        Size = new Size(440, 104);   // dpi-ok: placeholder; ShowProfile sizes the toast from its text before it is shown
+        Size = new Size(MinWidth, MinHeight);   // dpi-ok: placeholder; ShowProfile sizes the toast from its text before it is shown
         Opacity = 0;
         _anim.Tick += Anim_Tick;
-        Region = RoundedRegion(Width, Height, 18);
+        Region = RoundedRegion(Width, Height, 10);
     }
 
     private static Region RoundedRegion(int w, int h, int r)
@@ -88,8 +89,8 @@ public sealed class OsdForm : Form
         // these lines - so "75°C)" never splits after the degree sign the way GDI+ wrapping does,
         // and the measured height is the drawn height.
         using (var g = CreateGraphics())
-        using (var tF = Dpi.Font("Segoe UI", 19f, FontStyle.Bold))
-        using (var sF = Dpi.Font("Segoe UI", 12.5f, FontStyle.Bold))
+        using (var tF = Dpi.Font("Segoe UI", TitleFontSize, FontStyle.Bold))
+        using (var sF = Dpi.Font("Segoe UI", SubtitleFontSize, FontStyle.Bold))
         {
             int maxW = Math.Max(S(MinWidth), Math.Min(S(MaxWidth), Math.Min((int)(wa.Width * MaxScreenShare), wa.Width - S(120))));
             float maxTextW = maxW - S(TextX) - S(RightMargin);
@@ -105,17 +106,17 @@ public sealed class OsdForm : Form
 
             int titleH = (int)Math.Ceiling(_titleLines.Count * _titleLineH);
             int subH = (int)Math.Ceiling(_subLines.Count * _subLineH);
-            _subY = S(14) + Math.Max(S(44), titleH + S(2));     // one title line: y = 58 at 100 %
-            int h = Math.Max(S(MinHeight), _subY + subH + S(21)); // one subtitle line: 104 at 100 %
+            _subY = S(8) + titleH + S(3);
+            int h = Math.Max(S(MinHeight), _subY + subH + S(9));
 
             if (w != Width || h != Height)
             {
                 Size = new Size(w, h);
-                Region = RoundedRegion(Width, Height, S(18));
+                Region = RoundedRegion(Width, Height, S(10));
             }
         }
 
-        Location = new Point(wa.X + (wa.Width - Width) / 2, wa.Y + 90);
+        Location = new Point(wa.X + (wa.Width - Width) / 2, wa.Y + S(16));
         Invalidate();
         if (!Visible) Show();
         BringToFront();
@@ -154,8 +155,8 @@ public sealed class OsdForm : Form
         using (var ab = new SolidBrush(_accent))
         using (var ap = new GraphicsPath())
         {
-            var ar = new Rectangle(S(16), S(22), S(6), Height - S(44));
-            int d = S(6);
+            var ar = new Rectangle(S(10), S(10), S(4), Height - S(20));
+            int d = S(4);
             ap.AddArc(ar.X, ar.Y, d, d, 180, 90);
             ap.AddArc(ar.Right - d, ar.Y, d, d, 270, 90);
             ap.AddArc(ar.Right - d, ar.Bottom - d, d, d, 0, 90);
@@ -165,17 +166,17 @@ public sealed class OsdForm : Form
         }
 
         // kropka profilu: na srodku pierwszej linii tytulu
-        int dotD = S(12);
-        float dotY = S(14) + _titleLineH / 2f - dotD / 2f;
+        int dotD = S(7);
+        float dotY = S(8) + _titleLineH / 2f - dotD / 2f;
         using (var dot = new SolidBrush(_accent))
-            g.FillEllipse(dot, S(40), dotY, dotD, dotD);
+            g.FillEllipse(dot, S(26), dotY, dotD, dotD);
 
-        using var tF = Dpi.Font("Segoe UI", 19f, FontStyle.Bold);
-        using var sF = Dpi.Font("Segoe UI", 12.5f, FontStyle.Bold);
+        using var tF = Dpi.Font("Segoe UI", TitleFontSize, FontStyle.Bold);
+        using var sF = Dpi.Font("Segoe UI", SubtitleFontSize, FontStyle.Bold);
         using var tB = new SolidBrush(Color.White);
         using var sB = new SolidBrush(ColorTranslator.FromHtml("#C2C7D0"));
         // Exactly the lines ShowProfile broke and measured, one by one, from the same column.
-        float y = S(14);
+        float y = S(8);
         foreach (var l in _titleLines) { g.DrawString(l, tF, tB, S(TextX), y); y += _titleLineH; }
         y = _subY;
         foreach (var l in _subLines) { g.DrawString(l, sF, sB, S(TextX), y); y += _subLineH; }
