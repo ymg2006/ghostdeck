@@ -9,7 +9,7 @@ namespace GhostDeck;
 // =====================================================================
 //  Status
 // =====================================================================
-public sealed class StatusPage : ThemedPage
+public sealed partial class StatusPage : ThemedPage
 {
     private const int Pad = 28;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1500 };
@@ -45,11 +45,12 @@ public sealed class StatusPage : ThemedPage
     // Sub-tabs split the (heavy) Status page into shorter views: charts, history, gaming, EC bytes, change log.
     // Sub-tab glyphs follow the Settings strip convention (Segoe MDL2 Assets, see SubTabs).
     private readonly SubTabs _statusTabs = new(
-        new[] { Lang.T("st_sub_charts"), Lang.T("st_sub_history"), Lang.T("st_sub_gaming"), Lang.T("st_sub_bytes"), Lang.T("st_sub_log") },
-        new[] { "\uE9D2", "\uE81C", "\uE7FC", "\uE943", "\uEA37" });
+        new[] { Lang.T("st_sub_charts"), Lang.T("st_sub_history"), Lang.T("st_sub_gaming"), Lang.T("st_sub_bytes"), Lang.T("st_sub_log"), Lang.T("st_sub_disks") },
+        new[] { "\uE9D2", "\uE81C", "\uE7FC", "\uE943", "\uEA37", "\uEDA2" });
     private int _statusSub;
     private readonly SegControl _histRange = new(new[] { "5 min", "15 min", "30 min", "60 min" }, 1) { Size = new Size(300, 30), Visible = false };   // dpi-ok: SegControl's MinimumSize grows it to its labels
     private readonly Button _histExport = new() { Visible = false };
+    private readonly Button _histPng = new() { Visible = false, Text = "PNG" };   // (roadmap #46) the charts as a picture
     private readonly ThemedComboBox _sessPick = new() { Visible = false, Width = 280 };   // saved game sessions, newest first
     private readonly Button _sessExport = new() { Visible = false };
     private List<GameSession> _sessList = new();
@@ -65,8 +66,9 @@ public sealed class StatusPage : ThemedPage
         Controls.Add(_canvas);
 
         _statusTabs.Location = new Point(Pad, SubY);
-        _statusTabs.Changed += i => { _statusSub = i; _hist.Visible = i == 4; _histRange.Visible = _histExport.Visible = i == 1; _sessPick.Visible = _sessExport.Visible = i == 2; if (i == 2) RefreshSessions(); UpdateFpsViewer(); Relayout(); _canvas.Rebuild(); };
+        _statusTabs.Changed += i => { _statusSub = i; _hist.Visible = i == 4; _histRange.Visible = _histExport.Visible = _histPng.Visible = i == 1; _sessPick.Visible = _sessExport.Visible = i == 2; ShowDiskControls(i == SubDisks); if (i == 2) RefreshSessions(); UpdateFpsViewer(); Relayout(); _canvas.Rebuild(); };
         _canvas.Controls.Add(_statusTabs);
+        InitDisks();   // Status → Disks (StatusDisks.cs)
 
         // History range picker (5-60 min) lives on the canvas, shown only on the History sub-tab.
         _histRange.SelectedChanged += i => { _histMin = HistMins[i]; _canvas.Rebuild(); };
@@ -77,6 +79,9 @@ public sealed class StatusPage : ThemedPage
         _histExport.Text = Lang.T("st_hist_export");
         _histExport.Click += (_, _) => ExportHistory();
         _canvas.Controls.Add(_histExport);
+        Ui.StyleGhost(_histPng);
+        _histPng.Click += (_, _) => ExportHistoryPng();
+        _canvas.Controls.Add(_histPng);
 
         // Gaming: saved-session picker + per-session export (JSON/CSV).
         _sessPick.SelectedIndexChanged += (_, _) => _canvas.Rebuild();
@@ -98,7 +103,7 @@ public sealed class StatusPage : ThemedPage
         _hist.HeightChanged += () => { if (_statusSub == 4) { Relayout(); _canvas.Rebuild(); } };
         _canvas.Controls.Add(_hist);
 
-        _timer.Tick += (_, _) => RefreshAsync();
+        _timer.Tick += (_, _) => { if (OnScreen) RefreshAsync(); };   // a minimized window asks for nothing
         // Hidden page: stop the timer AND drop the offscreen buffer. It is sized to the whole
         // scrollable content (measured 6.4 MB at 1600x980) and, since pages are never disposed,
         // it would otherwise stay allocated for the rest of the session. OnPaint re-renders when
@@ -125,6 +130,7 @@ public sealed class StatusPage : ThemedPage
     /// <summary>Deep-link: jump straight to the Gaming sub-tab (used by the session-report popup).</summary>
     public void ShowGaming() => _statusTabs.SetActive(2, raise: true);
     public void ShowLog() => _statusTabs.SetActive(4, raise: true);
+    public void ShowDisks() => _statusTabs.SetActive(SubDisks, raise: true);
 
     private GameSession? SelectedSession()
     {
@@ -174,14 +180,18 @@ public sealed class StatusPage : ThemedPage
             Perf.Warm();   // disks, counters, battery estimate: queried here, the window thread reads the cached answers
             if (dev != null)
             {
+                // Shown values: they ride on the hardware reads of the last seconds (Ec.Shared). The
+                // curve tables change only when something writes them, and a write through the app
+                // forgets every remembered byte, so they are asked for again far less often.
                 try
                 {
-                    live = Ec.OnBackupPath
-                        ? new[] { Ec.ReadByte(dev.ShiftMode), (byte)0, (byte)0, Ec.ReadByte(dev.FanMode) }   // 0x34 / 0xEB have no slot there
-                        : Ec.ReadMany(new[] { dev.ShiftMode, (byte)0x34, (byte)0xEB, dev.FanMode });
+                    using (Ec.Shared())
+                        live = Ec.OnBackupPath
+                            ? new[] { Ec.ReadByte(dev.ShiftMode), (byte)0, (byte)0, Ec.ReadByte(dev.FanMode) }   // 0x34 / 0xEB have no slot there
+                            : Ec.ReadMany(new[] { dev.ShiftMode, (byte)0x34, (byte)0xEB, dev.FanMode });
                 }
                 catch { }
-                try { curve = Ec.ReadFanCurve(dev); } catch { }
+                try { using (Ec.Shared(15_000)) curve = Ec.ReadFanCurve(dev); } catch { }
             }
             try
             {
@@ -194,6 +204,7 @@ public sealed class StatusPage : ThemedPage
                     // Gaming: the last-session card / picker can change between ticks -> keep in sync
                     if (Visible && _statusSub == 2) { RefreshSessions(); Relayout(); }
                     if (Visible && _statusSub == 0 && Perf.DisksCached().Count != _laidDisks) Relayout();   // the storage box grew or shrank
+                    if (Visible && _statusSub == SubDisks && DisksHeightChanged()) Relayout();              // the list of folders grew or shrank
                     if (Visible) _canvas.Rebuild();
                 });
             }
@@ -321,6 +332,7 @@ public sealed class StatusPage : ThemedPage
             if (_dev?.FanCurve is { } fc) h += 16 + GridH(true, fc.Points);
             return h + 40;
         }
+        if (sub == SubDisks) return LayoutDisks(null, width - Pad * 2) + 40;
         return SecTop - 16 + _hist.PreferredHeight + 40;
     }
 
@@ -329,22 +341,23 @@ public sealed class StatusPage : ThemedPage
     /// <summary>Clicking the Status tab while already on it goes back to the first sub-tab.</summary>
     public override void OnReenter() => _statusTabs.SetActive(0, raise: true);
 
-    public override void OnEnter() { _hist.Visible = _statusSub == 4; _histRange.Visible = _histExport.Visible = _statusSub == 1; _sessPick.Visible = _sessExport.Visible = _statusSub == 2; if (_statusSub == 2) RefreshSessions(); UpdateFpsViewer(); Relayout(); _canvas.Rebuild(); RefreshAsync(); }
+    public override void OnEnter() { _hist.Visible = _statusSub == 4; ShowDiskControls(_statusSub == SubDisks); _histRange.Visible = _histExport.Visible = _histPng.Visible = _statusSub == 1; _sessPick.Visible = _sessExport.Visible = _statusSub == 2; if (_statusSub == 2) RefreshSessions(); UpdateFpsViewer(); Relayout(); _canvas.Rebuild(); RefreshAsync(); }
     public override void ApplyTheme() { base.ApplyTheme(); if (_canvas != null) { _canvas.BackColor = Theme.Surface; _hist.ApplyTheme(); _statusTabs.Invalidate(); _canvas.Rebuild(); } }
     public override void OnLanguageChanged()
     {
         _statusTabs.SetLabels(new[]
         {
             Lang.T("st_sub_charts"), Lang.T("st_sub_history"), Lang.T("st_sub_gaming"),
-            Lang.T("st_sub_bytes"), Lang.T("st_sub_log"),
+            Lang.T("st_sub_bytes"), Lang.T("st_sub_log"), Lang.T("st_sub_disks"),
         });
+        DisksLabels();
         _hist.SetLabels();
         _histExport.Text = Lang.T("st_hist_export");
         _sessExport.Text = Lang.T("st_hist_export");
         _canvas.Rebuild();
     }
 
-    protected override void Dispose(bool disposing) { if (disposing) { _timer.Dispose(); ChangeLog.Changed -= OnLogChanged; UpdateFpsViewer(); } base.Dispose(disposing); }
+    protected override void Dispose(bool disposing) { if (disposing) { _timer.Dispose(); _diskAnimTimer?.Dispose(); ChangeLog.Changed -= OnLogChanged; UpdateFpsViewer(); } base.Dispose(disposing); }
 
     // The page is painted by an inner canvas sized to the full content height; WinForms scrolls that
     // child natively (no manual translate), which removes the ghosting the self-scrolled paint had.
@@ -409,6 +422,7 @@ public sealed class StatusPage : ThemedPage
                 if (_p.D.Settings.ShowGrid) Ui.DrawGrid(e.Graphics, rest);
             }
             _p.DrawHistCursor(e.Graphics);   // cheap per-paint overlay (crosshair on the history charts)
+            _p.DrawDiskAnim(e.Graphics);     // Disks: the bars of a week that is sliding in
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -453,6 +467,7 @@ public sealed class StatusPage : ThemedPage
         if (_statusSub == 2) { RenderGaming(g, avail); return; }
         if (_statusSub == 3) { RenderBytes(g, avail, info); return; }
         if (_statusSub == 4) { RenderLog(g, avail); return; }
+        if (_statusSub == SubDisks) { RenderDisks(g, avail); return; }
 
         // ---- sub-tab 0: charts (rings + RAM + metric boxes + details card) ----
         int ring = RingSize(width);
@@ -719,6 +734,7 @@ public sealed class StatusPage : ThemedPage
     private void ChartsClick(Point p)
     {
         if (_statusSub == 2) { SpreadClick(p); return; }
+        if (_statusSub == SubDisks) { DisksClick(p); return; }
         if (_statusSub != 0) return;
         foreach (var b in _fanHelpBtns)
             if (!b.IsEmpty && b.Contains(p)) { HelpPopup.Toggle(_canvas, Rectangle.Round(b), Lang.T("st_fan_target_tip"), this); return; }
@@ -782,12 +798,27 @@ public sealed class StatusPage : ThemedPage
         if (_histExport.Bounds != eb) _histExport.Bounds = eb;
         _histExport.BringToFront();
 
+        // (roadmap #46) "PNG" sits left of Export: the charts below as a picture
+        var pngSz = TextRenderer.MeasureText(g, _histPng.Text, _histPng.Font);
+        int pwW = pngSz.Width + 28;
+        var pb = new Rectangle(eb.Left - pwW - 10, eb.Top, pwW, ewH);
+        if (_histPng.Bounds != pb) _histPng.Bounds = pb;
+        _histPng.BringToFront();
+
         var data = HwHistory.Window(TimeSpan.FromMinutes(_histMin));
         _histPlots.Clear();
         _histData = data;
         _histT0 = DateTime.Now - TimeSpan.FromMinutes(_histMin);
         _histSpanSec = _histMin * 60.0;
-        int top = SecTop + 44;
+        DrawHistoryCharts(g, avail, SecTop + 44, data);
+    }
+
+    private static int HistoryChartCount => HwHistory.HasRpm ? 4 : 3;
+
+    // The chart cards of the History view, top to bottom; returns the bottom edge of the last one.
+    // Shared by the page and by the PNG export, which draws the same cards onto a bitmap.
+    private int DrawHistoryCharts(Graphics g, int avail, int top, List<HwSample> data)
+    {
         top = DrawHistoryChart(g, top, avail, Lang.T("st_hist_temps"), "°C", data,
             s => s.CpuTemp, s => s.GpuTemp, "CPU", "GPU") + 24;
         // the fan curve target on the same 0-150 scale as the Status rings, 0 included (TECHNICAL §76)
@@ -808,9 +839,58 @@ public sealed class StatusPage : ThemedPage
             int peak = 0;
             foreach (var s in data) peak = Math.Max(peak, (int)s.Fps);
             int maxFps = Math.Max(60, (peak + 15 + 29) / 30 * 30);
-            DrawHistoryChart(g, top, avail, Lang.T("st_hist_fps"), "", data,
+            return DrawHistoryChart(g, top, avail, Lang.T("st_hist_fps"), "", data,
                 s => s.Fps, _ => -1, "FPS", "", maxFps, hint: Lang.T("st_hist_fps_hint"));
         }
+    }
+
+    // (roadmap #46) The History charts as a PNG: the cards exactly as the page draws them, in the
+    // current theme and range, under one caption line that says what the picture shows - app
+    // version, model, firmware, time and range - so it stands on its own in a report or a post.
+    private void ExportHistoryPng()
+    {
+        using var bmp = ComposeHistoryPng();
+        using var dlg = new SaveFileDialog
+        {
+            Filter = "PNG (*.png)|*.png",
+            FileName = $"ghostdeck-history-{DateTime.Now:yyyyMMdd-HHmm}.png",
+        };
+        if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
+        try { bmp.Save(dlg.FileName, System.Drawing.Imaging.ImageFormat.Png); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(FindForm(), string.Format(Lang.T("bk_err"), ex.Message), "GhostDeck", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>The picture <see cref="ExportHistoryPng"/> saves; the caller disposes it.</summary>
+    internal Bitmap ComposeHistoryPng()
+    {
+        var data = HwHistory.Window(TimeSpan.FromMinutes(_histMin));
+        int width = Math.Max(_canvas.Width, 720), avail = width - Pad * 2;
+        string model = "";
+        try { model = _dev?.Name ?? ""; } catch { }
+        string caption = string.Join("  ·  ", new[] { "GhostDeck " + D.AppVersion(), model, D.Firmware(),
+            DateTime.Now.ToString("g"), string.Format(Lang.T("fb_mins"), _histMin) }.Where(t => !string.IsNullOrWhiteSpace(t)));
+        using var capF = Dpi.Font("Segoe UI", 9.5f);
+        // the caption wraps on a narrow window, so its height is measured, never cut
+        const TextFormatFlags capFlags = TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+        int capH = Math.Max(capF.Height, TextRenderer.MeasureText(caption, capF, new Size(avail, int.MaxValue), capFlags).Height);
+        int top = Pad / 2 + capH + Pad / 2;
+        int height = top + HistoryChartCount * HistChartH + (HistoryChartCount - 1) * 24 + Pad / 2;
+        // 24-bit: text is drawn through GDI, which leaves the alpha of a 32-bit bitmap at zero
+        var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Theme.Surface);
+            TextRenderer.DrawText(g, caption, capF, new Rectangle(Pad, Pad / 2, avail, capH), Theme.Muted, capFlags);
+            // the page's hit-test list belongs to the charts on screen, not to this drawing
+            var onScreen = _histPlots.ToList();
+            try { DrawHistoryCharts(g, avail, top, data); }
+            finally { _histPlots.Clear(); _histPlots.AddRange(onScreen); }
+        }
+        return bmp;
     }
 
     // #172: chart geometry from the fonts. The header (46 px), the value-label column (62 px) and
@@ -1722,6 +1802,7 @@ public sealed class StatusPage : ThemedPage
     {
         bool onDot = p is { } pt && (_statusSub == 0
             ? _gpuHelpBtn.Contains(pt) || _fanHelpBtns[0].Contains(pt) || _fanHelpBtns[1].Contains(pt)
+            : _statusSub == SubDisks ? DisksHot(pt)
             : _statusSub == 2 && SpreadHit(pt) != -2);
         var want = onDot ? Cursors.Hand : Cursors.Default;
         if (owner.Cursor != want) owner.Cursor = want;

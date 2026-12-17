@@ -30,6 +30,15 @@ public abstract class ThemedPage : UserControl
     public virtual void OnEnter() { }
 
     /// <summary>
+    /// True when this page can be seen: it is the shown tab and the window is neither hidden nor
+    /// minimized. A page of a minimized window keeps <c>Visible</c> = true, so a refresh timer
+    /// gated on Visible alone went on asking the hardware every tick with nobody looking
+    /// (measured on a minimized window: the same rate of EC reads as with the Status tab open).
+    /// MainForm refreshes the shown page once when the window comes back.
+    /// </summary>
+    protected bool OnScreen => Visible && FindForm() is { Visible: true } f && f.WindowState != FormWindowState.Minimized;
+
+    /// <summary>
     /// The user clicked the tab they are already on. Pages with sub-tabs use it to go back to
     /// their own start view, so the tab icon doubles as a "home" button (discussion #9).
     /// </summary>
@@ -53,7 +62,14 @@ public abstract class ThemedPage : UserControl
     /// switch, resolution change): re-read anything derived from Display (rate lists, the
     /// controlled-display label). Debounced by MainForm.</summary>
     public virtual void OnDisplayChanged() { }
-    public virtual void ApplyTheme() { BackColor = Theme.Surface; Invalidate(true); }
+    public virtual void ApplyTheme() { BackColor = Theme.Surface; WindowChrome.Refresh(this); Invalidate(true); }
+
+    // the page scrolls, and so may panels inside it: their scroll bars follow the theme from the moment they have a window
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        WindowChrome.Watch(this);
+    }
 
     /// <summary>
     /// Translate painting to honour the scroll offset (call at the top of OnPaint).

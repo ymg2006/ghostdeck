@@ -725,6 +725,30 @@ read the code to know:
 Any further feature that writes something the vendor does not must be added to this list and to
 the two user-facing places above in the same change.
 
+### 19.10 GhostDeck installs nothing, with one exception: a newer .NET runtime at update time
+
+GhostDeck is a single executable. It installs no drivers, services, scheduled helpers or third-party software, and it does not ask the user to install anything. Since v1.35.0 it is built framework-dependent (about 2.5 MB instead of about 160 MB with the runtime inside), so it relies on the Microsoft .NET Desktop Runtime that is usually already present because other programs brought it.
+
+The one exception is a release that targets a newer .NET major version than the one installed. The updater then does not download and swap the executable. It shows a GhostDeck card with three choices: install the runtime together with the update, open Microsoft's download page, or cancel. "Install with .NET" downloads Microsoft's official Desktop Runtime installer, verifies its Authenticode signature (Microsoft Corporation), runs it, and only then continues with the normal signed self-update. Nothing happens without that click, nothing other than the .NET Desktop Runtime is ever installed, and the running version stays untouched on cancel or on any failure.
+
+Why: most users never installed .NET themselves, so a bare "install this first" prompt loses them, while shipping the runtime inside every update would make each download about 60 times larger.
+
+| The .NET card | When installing .NET did not succeed |
+|---|---|
+| ![The .NET card: Download .NET myself, Install with .NET, Cancel](images/net_update_card.png) | ![.NET was not installed: Download .NET myself, Close](images/net_update_failed_card.png) |
+
+The card is as wide as its three buttons need in the current language (`NetRuntimeCard.WidthFor`), never narrower than a plain message card, so no label wraps or is cut; checked in all 15 languages at 100-240 % in the preview tool.
+
+How it works (v1.47.0, `Core/Updater.cs`, `Core/DotNetRuntime.cs`, `Forms/NetRuntimeCard.cs`):
+
+- **How a release says which .NET it needs.** The asset name. `GhostDeck-win-x64.exe` runs on the .NET this build runs on; `GhostDeck-win-x64-net{N}.exe` needs the .NET {N} Desktop Runtime. When a release carries both, the plain one wins. Versions up to 1.46 know only the plain name: for a release without it they find no asset, replace nothing and open the release page, as at the 1.35 migration.
+- **Whether the computer has it.** A folder `shared\Microsoft.WindowsDesktop.App\{N}.*` under the x64 install location from `HKLM\SOFTWARE\dotnet\Setup\InstalledVersions\x64` (`InstallLocation`), or under `Program Files\dotnet`: the place the runtime host itself looks in.
+- **Which installer.** Microsoft's release metadata of the channel, `https://builds.dotnet.microsoft.com/dotnet/release-metadata/{N}.0/releases.json`: the newest release's `windowsdesktop` file `windowsdesktop-runtime-win-x64.exe` (rid `win-x64`), with its URL and SHA-512. The channel in the file must be `{N}.0`, the URL must be https on a `microsoft.com` host. No version or address is compiled in, so a later patch is picked up as Microsoft publishes it.
+- **What is checked before it runs.** The file is downloaded next to the GhostDeck exe and held open for reading (writers locked out) from the check until the installer has finished, as the update file is. It runs only when its SHA-512 equals the metadata's and its Authenticode signature verifies (WinVerifyTrust, as for the update itself, §23) with `Microsoft Corporation` as the organization (`O=`) of both the signer certificate and its issuer. Not the signer's common name: the .NET installers are signed as `CN=.NET, O=Microsoft Corporation` by `Microsoft Code Signing PCA 2011` / `2024` (checked on the 6.0, 8.0, 9.0 and 10.0 desktop runtime installers); only old ones, such as 3.1, carried `CN=Microsoft Corporation`.
+- **How it runs.** `/install /quiet /norestart`, the installer's documented switches. GhostDeck runs elevated, so no second prompt appears. Exit codes 0, 3010 (restart suggested) and 1641 count as done; then the runtime must be found as above, or the step fails. The installer file is deleted afterwards, and a leftover from an install cut short is removed at the next start.
+- **When something fails.** The page returns to "update available", and a card says .NET was not installed, the running version is unchanged, and offers Microsoft's page. The log names the step and the reason.
+- **Testing without a release.** A test build (version x.y.90 and up) reads the release from the file named in `GHOSTDECK_UPDATE_FEED` instead of GitHub, and with `GHOSTDECK_NET_MISSING={N}` treats .NET {N} as missing for the first question only (the check after the install is the real one). Release builds ignore both.
+
 ---
 
 ## 20. Gaming overlay and extra hardware metrics
@@ -921,6 +945,11 @@ so the app can install the update itself instead of only opening the download pa
 running exe as `GhostDeck.update.exe` (progress bar; size is checked against the release asset
 size) → the file's **Authenticode signature** is verified (below) → `StartSelfUpdate` →
 `Application.Exit()`.
+
+**A release that needs a newer .NET (v1.47.0).** An asset named `GhostDeck-win-x64-net{N}.exe`
+needs the .NET {N} Desktop Runtime. When the computer does not have it, *Install* first shows the
+.NET card (install .NET with the update, download it yourself, cancel) and goes on only after
+.NET is in place. The asset naming, the installer checks and the test switches are in §19.10.
 
 **The downloaded file must be signed by the release identity (`Core/Authenticode.cs`).** A release
 asset is just a file attached to a GitHub release: anyone with write access to the repository can
@@ -3020,6 +3049,48 @@ builder in its `powerreport` mode, which is how the wording above was checked.
 
 ![The power test sub-tab with the extended run selected](images/power_test_extended.png)
 
+### 60.13 A report longer than GitHub's form (1.48, #376)
+
+GitHub refuses an issue whose text is longer than 65,536 characters, and the limit covers the
+whole issue: the report field and every other field of the form together. The power-test report
+grows with the number of phases, and most of it is the per-second samples (one line per second of
+every phase, about 7,000 characters for a 90-second phase). Measured on real reports: a standard run
+is about 28,000 characters, an extended run about 55,000 to 57,000 (#381, #395), and an extended run
+on a board with a fourth mode about 75,000 (#376), because the fourth mode adds its own phase, one
+more Balanced phase and four EC dumps. That last report could not be pasted; the owner attached the
+saved file instead. Only the boards whose entry records a fourth mode cross the limit, and only in
+the extended run: four today (`15M3EMS1`, `15T1EMS1`, `2631EMS1`, `2651EMS1`).
+
+The saved file and the clipboard copy are now two texts. `ReportPage.PreparePowerReport` writes the
+full report (`PowerTest.BuildReport`) to the file first, then copies
+`PowerTest.BuildFormReport(result, device, full, fileName)`:
+
+- a report of up to `PowerTest.FormBudget` = 60,000 characters is copied unchanged, so the standard
+  run and the extended run without a fourth mode are exactly as before; the remaining 5,536
+  characters are left to the other fields of the form;
+- a longer report leaves out the per-second samples of the warm-up and of every Balanced phase after
+  the first. Their figures stay in the steady-state table and the baseline check, the samples of
+  Balanced (1), Silent, Extreme and the fourth mode stay, and so do the tables, the probe and the EC
+  dumps, character for character. The #376 report shrinks from about 75,000 to about 45,000;
+- if that is still too long (no such run exists today), all per-second samples are left out.
+
+A shortened copy says so where the samples begin: which phases are missing and the name of the saved
+file that holds them (or that the file could not be written). Each omitted block keeps its
+`[phase]` header with `(left out of this copy, see above)` under it, so a reader sees the structure
+of the run. The file never carries these lines. On the page a muted note under the saved-file link
+(`pt_form_short`) tells the user the copy is shortened and that the file can be attached to the
+issue, and the report field of `power-test.yml` says the same. The rule lives in one place, so a
+future run with more phases falls under it without another change.
+
+Checked without hardware by `DOC/tools/report-limit-probe` (25 checks on synthetic runs: an
+extended run with Apex sized like #376 is shortened to under 60,000 with the head and the dumps
+unchanged; the extended run without a fourth mode and the standard run with one are copied byte for
+byte; an oversized run drops every block; a Polish culture on the thread changes nothing). The
+preview tool shows the finished sub-tab with `PTDONE=1`, and with the note with `PTDONE=2`
+(on a fourth-mode board: `HARNESS_FW=2631EMS1.110`).
+
+![A finished extended run whose copy for the form was shortened](images/power_test_shortened_copy.png)
+
 ### 60.5 Where it lives
 
 `Core/PowerTest.cs` holds the measurement, the processor load and the report builder, with no UI
@@ -4300,7 +4371,7 @@ The curve table has the shape of the §17.3 tables: an anchor, six thresholds an
 
 **Addressing.** A slot is addressed as class[index], per model (`DeviceProfile.BlockPath`, `BlockPathSpec`). That index is what the firmware's own read and write routines take, and it does not follow EC addresses in order: on the Delta 15, whose firmware table the owner decoded, `MSI_CPU[3]` is EC `0x70` while `MSI_CPU[5..10]` are `0x6A..0x6F`, and `MSI_AP[2]` is `0xCD`. EC addresses therefore play no part on this path. The rest of the app keeps naming "this model's shift register" by the address in its entry; `Ec` turns exactly those named registers (shift mode, fan mode, temperatures, duty) into slots, and any other address is refused with `EcPathException`. That is why the charge limit, Fan Boost, keyboard backlight, the webcam switch, the Fn/Win swap, the full EC dump of the report wizard and the power test are unavailable here.
 
-**Identification.** The EC version comes from the `MSI_Software` block (`EcBlocks.ReadEcVersion`): 34 slots, one character each, slots 6-33 in the layout newer boards keep at EC `0xA0` (`17G1EMS1.102` `01252019` `09:14:25` on a GS75 Stealth 8SE, the one machine measured so far; 55 ms). The firmware flags the block "expensive", so Windows calls its enable routine before the read; the other blocks on that machine carry the same flag. A version is used only when it starts with the board code from the BIOS, and it picks the EC line when exactly one line on record matches; otherwise the rules below decide, so a machine already on this path keeps its model. It is kept in `Ec.BackupEcVersion` for reports and issue forms and does NOT enter the firmware string: that string is the key of the passed path test and of the firmware guard. Without a version the model is named from the SMBIOS BIOS version. MSI BIOS versions read `E` + four-character board code + platform letter + `MS` (`E16W2IMS.105`, `E15CKAMS.10C`); the EC line of the same board starts with the same four characters (`16W2EMS1`, `15CKEMS1`). `Ec.TryBackupPath` requires three things: the board code maps to exactly one EC prefix in the database (a board with two EC lines, such as `16W1EMS1` / `16W1EMS2`, is told apart by the SMBIOS model name through `Devices.PickByProductName`: the entry must list that exact variant and every other word of the name, otherwise the board stays unidentified; issue #339), that model has a layout on record, and the blocks answer with a plausible CPU temperature (1-119). The shift and fan-mode slots are read for the report but no longer judged (1.46.0, #230): after a cold boot with no vendor software started they hold whatever the firmware boots with, not the `C?`/`?D` pair Dragon Center leaves behind, and judging them made such a laptop "unsupported" until Dragon Center had run once. The model is already settled by the three identifiers above, nothing is written at start, and the path test puts back whatever values it found. The firmware string becomes the EC prefix with the BIOS version it came from, e.g. `16W2EMS1 (BIOS E16W2IMS.105)`.
+**Identification.** The EC version comes from the `MSI_Software` block (`EcBlocks.ReadEcVersion`): 34 slots, one character each, slots 6-33 in the layout newer boards keep at EC `0xA0` (`17G1EMS1.102` `01252019` `09:14:25` on a GS75 Stealth 8SE, the one machine measured so far; 55 ms). The firmware flags the block "expensive", so Windows calls its enable routine before the read; the other blocks on that machine carry the same flag. A version is used only when it starts with the board code from the BIOS, and it picks the EC line when exactly one line on record matches; otherwise the rules below decide, so a machine already on this path keeps its model. It is kept in `Ec.BackupEcVersion` for reports and issue forms and does NOT enter the firmware string: that string is the key of the passed path test and of the firmware guard. Without a version the model is named from the SMBIOS BIOS version. MSI BIOS versions read `E` + four-character board code + three letters, usually a platform letter + `MS` (`E16W2IMS.105`, `E15CKAMS.10C`), on some units another pair (`E16V3INV.102` on a GS66 Stealth 10UH with EC `16V3ENV1`, #415; accepted from the version after 1.48.0, before that such a unit showed as unsupported); the EC line of the same board starts with the same four characters (`16W2EMS1`, `15CKEMS1`). `Ec.TryBackupPath` requires three things: the board code maps to exactly one EC prefix in the database (a board with two EC lines, such as `16W1EMS1` / `16W1EMS2`, is told apart by the SMBIOS model name through `Devices.PickByProductName`: the entry must list that exact variant and every other word of the name, otherwise the board stays unidentified; issue #339), that model has a layout on record, and the blocks answer with a plausible CPU temperature (1-119). The shift and fan-mode slots are read for the report but no longer judged (1.46.0, #230): after a cold boot with no vendor software started they hold whatever the firmware boots with, not the `C?`/`?D` pair Dragon Center leaves behind, and judging them made such a laptop "unsupported" until Dragon Center had run once. The model is already settled by the three identifiers above, nothing is written at start, and the path test puts back whatever values it found. The firmware string becomes the EC prefix with the BIOS version it came from, e.g. `16W2EMS1 (BIOS E16W2IMS.105)`.
 
 **The curve is read back after it is applied (1.46.x, #48, #352).** A Delta 15's diagnostic package caught the controller holding its factory tables (CPU `0 45 60 70 75 80`, GPU `0 55 65 80 100 120`) with the fan mode at `0x8D`, seconds after the change history had logged the owner's curve as applied; the path test and the two-table test, which write the tables many seconds after the mode, saw their tables kept. So on this path the normal apply routes (a profile with an assigned curve, a tray preset, the curve switch, the editor's re-apply, the restore at start or resume) call `Ec.VerifyBackupCurveLater` after the tables and the curve mode: on a worker, at 2, 2 and 4 s (`CurveCheckDelaysMs`), it reads both tables fresh and writes them again when they differ, at most twice. A generation counter, bumped by every curve write, fan-mode write and recipe, ends the check as soon as anything else is written, and so does a fan mode that is no longer the curve mode, so a later profile or curve is never overwritten. The tests (fan sweep, two-table test, path test) do not call it. A curve that needed a second write is logged as "written again (Nx), now kept", one the controller would not keep as "did not keep the table" with the speed slots it holds, so the next diagnostic package says which of the two it is. Why the controller replaces the table is not known; the replay tests (`backupcurve` mode of the preview tool) cover the three outcomes, not the firmware.
 
@@ -4310,7 +4381,7 @@ The curve table has the shape of the §17.3 tables: an anchor, six thresholds an
 
 **The path test** (`Core/BackupPathTest.cs`, cards in `Forms/BackupTestForm.cs`) establishes on the owner's machine that profile switching works, and unlocks it there. It is offered at start while it has not passed, and from the tray menu. The order is fixed and each stage must succeed before the next one writes:
 
-1. *Read.* Block survey, current shift and fan mode, layout check. A mismatch ends the run with nothing written.
+1. *Read.* Block survey, current shift and fan mode, layout check. The shift slot must hold a `0xC?` value (a scenario Dragon Center or MSI Center set since boot) or `0x80`, the firmware's boot value when no vendor software has run since boot (accepted from 1.48.0, #368; seen also in #290, #316, #366); the fan slot a `0x?D` value. A mismatch ends the run with nothing written. Whatever this stage finds is what stage 5 writes back.
 2. *One byte.* The fan-mode slot is set to the other stock value (auto / silent), read back, and put back. A value that does not stick ends the run.
 3. *Profiles.* Silent and Balanced are applied, read back, held for 6 s and read again. Extreme, Super Battery and Extreme again each run a 20 s all-core load.
 4. *Fan curve (optional, off unless the owner turns it on).* See below.
@@ -4340,7 +4411,7 @@ The original values go to `backup-path-restore.json` before the first write, so 
 
 **Diagnostics and testing.** `msi-wmi-blocks.txt` in the diagnostic package lists eight blocks in full, then `MSI_Software` with the EC version found in it, with the time each query took, the type and `write` qualifier of the value property, whether a single instance can be fetched by path, and the block routine names found in the firmware table (`WQxx` read, `WSxx` write). `MSI_Software` is not read: the firmware flags it as an expensive collection. `wmi-interface.txt` carries the verdict of the backup-path check and its readings. `MSIPS_BLOCKS_FILE=<msi-wmi-blocks.txt>` with `MSIPS_BLOCKS_BIOS=<version>` replays a saved dump instead of querying WMI (writes land in the in-memory copy; `MSIPS_BLOCKS_STUCK=1` makes the copy ignore them).
 
-**What is confirmed so far.** The read path: by the diagnostic packages of all three machines. The write path and the test on hardware: two path tests by the GF65 Thin 10UE owner on 8 October 2026 (#230), one with Windows turbo boost and one without, both passed - Super Battery delivered 52 % and 34 % of the slower Extreme run's work, every profile read back as written, the restore was confirmed by read-back, and the fan followed the raised table in both phases of the curve check. MSI's services were running during both runs and did not interfere. Against replayed dumps: the full run on all three machines, including a firmware that ignores a write. On 18 October 2026 the owner added the two checks the test cannot make - Silent audibly quieter than Balanced under light load, switching stable over days - and the GF65 Thin 10UE entry became the first tested model of this generation (DataVersion 20261024). A second GF65 Thin 10UE owner's Dragon Center capture (#331, 7 November 2026, BIOS version not given) moved `MSI_System[7]` `C1`/`C1`/`C4`/`C2` like the recipes, but `MSI_System[9]` read `1C`/`0C`/`0C`/`0C` where the first owner's read `1D`/`0D`/`0D`/`0D` (bit 0 clear); the recipes keep the path-tested values until his own path test reports. The Delta 15 A5EFK: a second owner's path test on 31 October 2026 (FabioBros28, #48 / discussion #241, app 1.43.0, BIOS `E15CKAMS.110`) passed - every profile read back as written, the restore confirmed, Super Battery 75 % of Extreme's work (3147 vs 4140 MHz) - and its curve step was conclusive by the duty readback; the entry got the verified curve (DataVersion 20261123) and stays Experimental until the two checks. Its recipes are msi-ec's: an MSI Center capture from the same laptop (#314, sent from a second account) held C4 / 8D in all four columns. The GS66 Stealth (`16V1EMS1`, #258) joined on 20 October 2026 from its owner's block report, which shows every fingerprint marker; its recipes are msi-ec's, and switching Dragon Center scenarios moved neither the shift nor the fan slot in that capture. The same owner's second capture (#268, 23 October 2026) moved both slots exactly to the entry's values in all four scenarios (shift `C1`/`C1`/`C4`/`C2`, fan `1D`/`0D`/`0D`/`0D`); a second owner (#291, #292, Dragon Center 2.0.155, 27 October 2026) confirmed the same values and passed the path test: every profile read back as written, the restore confirmed, Super Battery 27 % of Extreme's work (1053 vs 3567 MHz). Its curve step was inconclusive - the fan already sat at duty 100 at 95 °C before the table was raised, and only the turbo phase rose (4748 -> 6078 rpm) - so the curve stays off on this board. The entry stays Experimental until the owner confirms the two checks. The GE66 Raider 10SF (`1541EMS1`, #303, BIOS `E1541IMS.10A`, Dragon Center 2.0.158) joined on 29 October 2026: its entry already carried msi-ec's G1 recipes, and its owner's block report - the same instance counts as the GS66 - moved the shift slot `C1`/`C1`/`C4`/`C2` and the fan slot `1D`/`0D`/`0D`/`0D` with the scenarios, so the Dragon Center layout was added. Its owner's path test on 1 November 2026 (app 1.42.0, Dragon Center services running) passed: every profile read back as written right after the write and after the hold, the restore confirmed, Super Battery 41 % of Extreme's work (926 vs 2188 MHz). Its curve step was conclusive, as on the GF65: with every speed slot of `MSI_CPU` raised to 80 and the fan mode at 0x8D, the fan went 2394 -> 4192 rpm in the comfort shift mode while the CPU cooled, and 4748 in turbo; the entry got the verified curve (DataVersion 20261122) and stays Experimental until the owner confirms the two checks. The GF63 Thin 9SC (`16R3EMS1.104`, #344, MSI Center 2.0.49) joined on 11 November 2026 (DataVersion 20261206): in its owner's block report the fan slot moved `1D`/`0D`/`0D`/`0D` with the scenarios, the entry's recipe, while the shift slot read `C4` in all four columns, so the capture confirms the fan recipe only; the layout was added so the path test can check the shift slot on that board. One fan: `MSI_AP[4]` read 0 throughout. Its owner's path test the same day (app 1.44.0, BIOS `E16R3IMS.108`) passed: every profile read back as written, the shift slot `C1`/`C1`/`C4`/`C2` included, the restore confirmed, Super Battery 42 % of Extreme's work (1196 vs 2901 MHz). The curve step was inconclusive - the duty already sat at 85, the table's top value, at 95 °C before the table was raised - so the curve stays off. On 12 November 2026 the owner confirmed Silent audibly quiet and switching stable, and the entry became tested (DataVersion 20261211). The GF63 Thin 10U / 10SC / 10UC (`16R5EMS1.102`, #345, BIOS `E16R5IMS.104`, Dragon Center 2) joined the same day (DataVersion 20261207): its owner's block report showed the same instance counts, but all four columns were identical (shift `C4`, fan `0D`), so no recipe is confirmed by it; the layout was added so the path test can run. On the Delta 15 A5EFK the two-table test and the fan sweep ran on this path for the first time (#352, app 1.46.0, 14 November 2026, two fans, tachometers from the `MSI_AP` pairs): fan 1 follows table 1 alone, fan 2 follows table 2 with table 1 adding to it at 45/45 (3162 rpm against 2705), a table 2 of all zeros sends fan 2 to full speed (3834 rpm) while a table 1 of all zeros stops fan 1; the sweep tops out at about 3930 / 3800 rpm at 100 % with nothing above it. Two more MSI Center 2.0.75 captures from that laptop (#314, #353) showed identical columns, so the vendor's tiles do not reach the controller there. The GS66 Stealth 10UE / 10UH (`16V3EMS1`, #354, BIOS `E16V3IMS.111`, Dragon Center 2.0.157) joined on 15 November 2026 (DataVersion 20261214): its owner's block report carried every fingerprint marker and moved the shift and fan slots to the recipes for Silent, Balanced and Extreme; the Super Battery column repeated Silent, so that recipe is msi-ec's and was unconfirmed by the capture. Its owner's path test the same day (app 1.46.0) passed: every profile read back as written, Super Battery's `C2`/`0D` included, the restore confirmed, Super Battery 64 % of Extreme's work (1709 vs 2208 MHz). Its curve step was conclusive: with every speed slot of `MSI_CPU` raised to 130 and the fan mode at 0x8D, the fan went 2840 -> 4736 rpm in the comfort shift mode and 6516 in turbo; the entry got the verified curve (DataVersion 20261215) and stays Experimental until the owner confirms the two checks. Its Fan Boost was looked for and is not reachable: between the owner's diagnostic packages with Cooler Boost off and on, only `MSI_System[14]` changed apart from the tachometers (`0x8F` -> `0x49`); a one-off test build (1.46.97, 16 November 2026) wrote `0x49` for 30 s with the original value saved for restore, and the slot kept moving by itself between 183 and 190 every second before, during and after the write, the controller replaced the written value at once, and neither fan moved from about 2740 rpm. The slot is a live reading, not a switch, so Fan Boost stays unavailable on `16V3EMS1`. The GL65 Leopard 10SFK (`16U7EMS1.106`, #362, Dragon Center 2.0.126) joined on 21 November 2026 (DataVersion 20261218): its owner's block report showed the same instance counts and moved the shift slot `C1`/`C1`/`C4`/`C2` and the fan slot `1D`/`0D`/`0D`/`0D` with the scenarios, the standard recipes with a real Silent value; msi-ec files the prefix under CONF_G1_1, which has no Silent fan mode, so the weekly sync had parked it in `NOSILENT_ACK` until this capture.
+**What is confirmed so far.** The read path: by the diagnostic packages of all three machines. The write path and the test on hardware: two path tests by the GF65 Thin 10UE owner on 8 October 2026 (#230), one with Windows turbo boost and one without, both passed - Super Battery delivered 52 % and 34 % of the slower Extreme run's work, every profile read back as written, the restore was confirmed by read-back, and the fan followed the raised table in both phases of the curve check. MSI's services were running during both runs and did not interfere. Against replayed dumps: the full run on all three machines, including a firmware that ignores a write. On 18 October 2026 the owner added the two checks the test cannot make - Silent audibly quieter than Balanced under light load, switching stable over days - and the GF65 Thin 10UE entry became the first tested model of this generation (DataVersion 20261024). A second GF65 Thin 10UE owner's Dragon Center capture (#331, 7 November 2026, BIOS version not given) moved `MSI_System[7]` `C1`/`C1`/`C4`/`C2` like the recipes, but `MSI_System[9]` read `1C`/`0C`/`0C`/`0C` where the first owner's read `1D`/`0D`/`0D`/`0D` (bit 0 clear); the recipes keep the path-tested values until his own path test reports. The Delta 15 A5EFK: a second owner's path test on 31 October 2026 (FabioBros28, #48 / discussion #241, app 1.43.0, BIOS `E15CKAMS.110`) passed - every profile read back as written, the restore confirmed, Super Battery 75 % of Extreme's work (3147 vs 4140 MHz) - and its curve step was conclusive by the duty readback; the entry got the verified curve (DataVersion 20261123) and stays Experimental until the two checks. Its recipes are msi-ec's: an MSI Center capture from the same laptop (#314, sent from a second account) held C4 / 8D in all four columns. The GS66 Stealth (`16V1EMS1`, #258) joined on 20 October 2026 from its owner's block report, which shows every fingerprint marker; its recipes are msi-ec's, and switching Dragon Center scenarios moved neither the shift nor the fan slot in that capture. The same owner's second capture (#268, 23 October 2026) moved both slots exactly to the entry's values in all four scenarios (shift `C1`/`C1`/`C4`/`C2`, fan `1D`/`0D`/`0D`/`0D`); a second owner (#291, #292, Dragon Center 2.0.155, 27 October 2026) confirmed the same values and passed the path test: every profile read back as written, the restore confirmed, Super Battery 27 % of Extreme's work (1053 vs 3567 MHz). Its curve step was inconclusive - the fan already sat at duty 100 at 95 °C before the table was raised, and only the turbo phase rose (4748 -> 6078 rpm) - so the curve stays off on this board. On 23 November 2026 the owner confirmed Silent quieter than Balanced under a light load and switching stable over days, and the entry became tested (DataVersion 20261221). The GE66 Raider 10SF (`1541EMS1`, #303, BIOS `E1541IMS.10A`, Dragon Center 2.0.158) joined on 29 October 2026: its entry already carried msi-ec's G1 recipes, and its owner's block report - the same instance counts as the GS66 - moved the shift slot `C1`/`C1`/`C4`/`C2` and the fan slot `1D`/`0D`/`0D`/`0D` with the scenarios, so the Dragon Center layout was added. Its owner's path test on 1 November 2026 (app 1.42.0, Dragon Center services running) passed: every profile read back as written right after the write and after the hold, the restore confirmed, Super Battery 41 % of Extreme's work (926 vs 2188 MHz). Its curve step was conclusive, as on the GF65: with every speed slot of `MSI_CPU` raised to 80 and the fan mode at 0x8D, the fan went 2394 -> 4192 rpm in the comfort shift mode while the CPU cooled, and 4748 in turbo; the entry got the verified curve (DataVersion 20261122) and stays Experimental until the owner confirms the two checks. The GF63 Thin 9SC (`16R3EMS1.104`, #344, MSI Center 2.0.49) joined on 11 November 2026 (DataVersion 20261206): in its owner's block report the fan slot moved `1D`/`0D`/`0D`/`0D` with the scenarios, the entry's recipe, while the shift slot read `C4` in all four columns, so the capture confirms the fan recipe only; the layout was added so the path test can check the shift slot on that board. One fan: `MSI_AP[4]` read 0 throughout. Its owner's path test the same day (app 1.44.0, BIOS `E16R3IMS.108`) passed: every profile read back as written, the shift slot `C1`/`C1`/`C4`/`C2` included, the restore confirmed, Super Battery 42 % of Extreme's work (1196 vs 2901 MHz). The curve step was inconclusive - the duty already sat at 85, the table's top value, at 95 °C before the table was raised - so the curve stayed off then. On 12 November 2026 the owner confirmed Silent audibly quiet and switching stable, and the entry became tested (DataVersion 20261211). A second owner's path test (#368, the same EC version and BIOS, no MSI software at all, app 1.48.0 after a cold boot with the start value `0x80`) passed on 6 December 2026 with Super Battery at 29 % of Extreme's work, and its curve step was clear: with every speed slot raised to 62 the fan went 3106 -> 3701 RPM in the comfort shift mode while the CPU cooled 8 °C, so the curve is on for this board from DataVersion 20270106. The GF63 Thin 10U / 10SC / 10UC (`16R5EMS1.102`, #345, BIOS `E16R5IMS.104`, Dragon Center 2) joined the same day (DataVersion 20261207): its owner's block report showed the same instance counts, but all four columns were identical (shift `C4`, fan `0D`), so no recipe is confirmed by it; the layout was added so the path test can run. On the Delta 15 A5EFK the two-table test and the fan sweep ran on this path for the first time (#352, app 1.46.0, 14 November 2026, two fans, tachometers from the `MSI_AP` pairs): fan 1 follows table 1 alone, fan 2 follows table 2 with table 1 adding to it at 45/45 (3162 rpm against 2705), a table 2 of all zeros sends fan 2 to full speed (3834 rpm) while a table 1 of all zeros stops fan 1; the sweep tops out at about 3930 / 3800 rpm at 100 % with nothing above it. Two more MSI Center 2.0.75 captures from that laptop (#314, #353) showed identical columns, so the vendor's tiles do not reach the controller there. The GS66 Stealth 10UE / 10UH (`16V3EMS1`, #354, BIOS `E16V3IMS.111`, Dragon Center 2.0.157) joined on 15 November 2026 (DataVersion 20261214): its owner's block report carried every fingerprint marker and moved the shift and fan slots to the recipes for Silent, Balanced and Extreme; the Super Battery column repeated Silent, so that recipe is msi-ec's and was unconfirmed by the capture. Its owner's path test the same day (app 1.46.0) passed: every profile read back as written, Super Battery's `C2`/`0D` included, the restore confirmed, Super Battery 64 % of Extreme's work (1709 vs 2208 MHz). Its curve step was conclusive: with every speed slot of `MSI_CPU` raised to 130 and the fan mode at 0x8D, the fan went 2840 -> 4736 rpm in the comfort shift mode and 6516 in turbo; the entry got the verified curve (DataVersion 20261215). On 9 December 2026 the owner confirmed Silent noticeably quieter than Balanced under a light load and switching stable with all four profiles, and the entry became tested (DataVersion 20270112). Its Fan Boost was looked for and is not reachable: between the owner's diagnostic packages with Cooler Boost off and on, only `MSI_System[14]` changed apart from the tachometers (`0x8F` -> `0x49`); a one-off test build (1.46.97, 16 November 2026) wrote `0x49` for 30 s with the original value saved for restore, and the slot kept moving by itself between 183 and 190 every second before, during and after the write, the controller replaced the written value at once, and neither fan moved from about 2740 rpm. The slot is a live reading, not a switch, so Fan Boost stays unavailable on `16V3EMS1`. The same owner later reached Cooler Boost outside GhostDeck, by writing the EC directly through a kernel driver (PawnIO, 9 December 2026, #354): register `0x98`, `0x02` off and `0x82` on, bit 7 being the switch, the msi-ec G1 Cooler Boost bit. GhostDeck loads no driver (§20.2) and none of the data blocks exposes that register, so this does not change what GhostDeck can do there. The GL65 Leopard 10SFK (`16U7EMS1.106`, #362, Dragon Center 2.0.126) joined on 21 November 2026 (DataVersion 20261218): its owner's block report showed the same instance counts and moved the shift slot `C1`/`C1`/`C4`/`C2` and the fan slot `1D`/`0D`/`0D`/`0D` with the scenarios, the standard recipes with a real Silent value; msi-ec files the prefix under CONF_G1_1, which has no Silent fan mode, so the weekly sync had parked it in `NOSILENT_ACK` until this capture. The GS65 Stealth Thin 8RF (`16Q2EMS1.T40`, #408, BIOS `E16Q2IMS.112`, MSI Center 2.0.48) joined on 5 December 2026 (DataVersion 20270104): its owner's block report showed the same instance counts and all four markers, but all four columns were identical (shift `0x80`, fan `0x8C`, both outside the recipe set), so no recipe is confirmed by it; the recipes are msi-ec's (CONF_G1_3, which lists `16Q2EMS1.T` firmware). The layout was added from the report; switching stays locked, and the path test refuses to start while the fan slot reads `0x8C` (it starts only from a `?D` fan value), so the owner was asked for a report with Dragon Center switching the modes. Two fans: `MSI_AP[2]` and `MSI_AP[4]` both live. The Alpha 15 A3DDK (`16U6EMS1.102`, #403, BIOS `E16U6AMS.10C`, AMD, MSI Center 2.0.48) joined on 10 December 2026 (DataVersion 20270108), a board in neither the database nor msi-ec until then: its owner's block report showed the same instance counts, but no block slot moved with the MSI Center scenarios although the owner reports the fans reacting to them, and Dragon Center no longer installs there. The recipes are this generation's standard ones, confirmed by no capture; the layout was added so the path test can run. A second GS66 Stealth 10UH (#415, BIOS `E16V3INV.102`, EC `16V3ENV1.100` as the owner gave it, Dragon Center 2.0.158) sent a block report with all four scenarios switched, the recipes 1:1 with Super Battery's `C2`/`0D` included; that unit showed as unsupported until the BIOS shape `INV` was accepted (the version after 1.48.0).
 
 ## 82. The Models tab: five sub-tabs and the model history dates (2026-10)
 
@@ -4570,8 +4641,9 @@ the hook is `Ec.MirrorToFan2`, set by the tray context and the one-shot CLI). Sw
 removes the prefix and writes the saved Fan 2 tables back, so the board is as it was before the
 opt-in. The chart's note line says which state the page is in. It is a settings matter, not a
 model-database one: `SingleFan` keeps its meaning (one fan, one slider), and the rule "the fan
-follows the higher table" has been measured on one board so far - the switch's help and the
-consent card say to run the two-table test first on any other single-fan model.
+follows the higher table" has been measured on two single-fan boards so far (`15K1IMS1`, #293;
+`15T1EMS1`, #388) - the switch's help and the consent card say to run the two-table test first on
+any other single-fan model.
 
 The two-table test is also the fourth card on the Report start screen (`UI/ReportPage.cs`,
 `LandN` = 4, four in a row on a wide window, two by two below that); the card jumps to the Fan
@@ -4959,3 +5031,696 @@ the looks with `DASHLAYOUT="core.cpuPower{look=trail;scale=100;range=5}:2x1,..."
 |:---:|:---:|
 | ![The CPU power widget in its three looks](images/cpu_power_widgets.png) | ![The CPU power box on Status](images/status_cpu_power.png) |
 | The widget: number, dial and trail in 1x1, then the arc dial at 150 W in 2x2, the trail at 100 W and the number in 2x1 (the trail is the preview tool's made-up two minutes) | Status: the box under the battery time, with the help dot |
+
+## 90. Fan Boost until cooled, actions on the temperature card, automation pause, scenes as a file, History as a picture (1.47)
+
+Five small features that share one property: none adds a hardware read or a new kind of write.
+Each uses a reading the app already takes or a write it already made.
+
+### 90.1 Fan Boost off once the laptop has cooled (roadmap #37)
+
+`AppSettings.FanBoostUntilTemp` (°C, 0 = off; Settings → Power, 55 to 80 °C). While Fan Boost is
+on, every hardware sample of the 3 s poll (`SampleHw`, the same sample the History and the
+temperature alert use) goes to `TrayContext.OnBoostCoolSample`:
+
+- the value judged is the hotter of CPU and GPU; a sample without a reading is skipped;
+- at or above the target the count starts again;
+- Fan Boost has to have run for 30 s (`BoostCoolMinMs`), so a boost switched on while the laptop
+  is already cool is not ended at once;
+- three samples in a row below the target (about 10 s) end it: `SetCoolerBoostState(false, auto: true)`,
+  the same call the timer makes, with its own line for the toast and the change history
+  ("Cooled to N °C - back to the profile's fans").
+
+The auto-off timer (`FanBoostSeconds`) runs beside it unchanged and is the upper limit when both
+are set; with the timer on *Never*, Fan Boost runs for as long as the laptop stays above the
+target, which is the intended use while a game is running. Nothing is checked during a composed
+EC operation (`_ecBusy`), like the timer. No Fan Boost register exists on the backup WMI path,
+so the rule has nothing to act on there.
+
+**Switching off and the fan mode.** `Ec.SetCoolerBoost` says whether it changed the bit. Clearing
+the bit does not always bring the fans down: the firmware keeps them at full speed until the fan
+mode is written again, so a switch-off that did clear the bit writes the fan mode back (the app:
+the mode it read before the boost; the one-shot command line, which has no such memory: the mode
+the controller holds at that moment, so a custom curve stays a custom curve). A switch-off that
+finds Fan Boost off already writes nothing. When the mode could not be written, it stays owed
+(`_fanRestoreDue`) and is tried again by the timer and by the samples above, up to six times,
+then given up with a line in the change history. A fan mode set on purpose in between (a profile,
+a curve switched on in the editor, the stock fans) settles the debt: the owed mode is out of date
+and is dropped. This is decided in one place for every path: `Ec.WritesTo(register)` counts the
+writes to a register that went through in this run (the write and its count are one step under
+the lock every write takes), the count is noted before the attempt that fails (`_fanRestoreMark`),
+and an owed mode whose register has been written since is not written (`DropStaleFanRestore`).
+The retry itself looks at the count and writes in one step (`Ec.SetFanModeIfUnchanged`), so a
+setting made from another thread cannot land between the look and the write. A profile whose
+recipe failed half way through after it had set the fan mode is covered the same way. What the
+count cannot know: a write the controller took although the call reported a failure. The command line's answer says what happened: "fan boost: on",
+"already on", or the reason it failed; "on" only when this call changed the bit (`Ec.SetCoolerBoost`
+reads and writes in one step and says so), not when something else brought it to the asked state
+a moment before; "(auto-off in N s)" only when a timer was set for it. The paths after a failed
+write and the one-shot switch-off were read from the code and not tried on a laptop; whether the
+controller keeps the fan mode it had before the boost while the boost runs was not measured.
+
+The row's label carries a help dot (`CardSection.AddRow(label, control, help)`, the "?" right
+after the label, so the list keeps its column). Its bubble says what "cooled" means: both the
+processor and the graphics card are watched, the 30 s minimum, and the timer as the upper limit.
+
+![Settings, Power: the timer and the rule under it](images/fan_boost_cooled.png)
+
+### 90.2 The temperature card's buttons (roadmap #50)
+
+The alert card (`ShowThermalCard`) is the plain `GhostCardForm` with its two buttons given a
+job. *Turn on Fan Boost* is offered when the model is writable, not on the backup path and Fan
+Boost is off; *Switch to Silent* when the model is writable and Silent is not the active
+profile. With both, the accent button is Fan Boost and the second button Silent; with one, the
+second button is *Later*; with neither, the card is the acknowledge-only message it was. The
+second button's action is `GhostCardForm.LaterAction`, a plain property, so a message card needs
+no subclass for it. Both actions run the same calls as a click in the tray menu
+(`SetCoolerBoostState(true)`, `SetProfile(Silent)`), are logged as such, and check the state
+again when clicked, since a card can stay on screen for a while. The card is shown without
+taking the focus, as before.
+
+![The temperature card with its two buttons](images/thermal_card_actions.png)
+
+### 90.3 Automation pause (roadmap #75)
+
+`AppSettings.AutomationPausedUntil` (`DateTime`, `MinValue` = not paused). While it lies in the
+future, `Poll` skips `CheckBatteryRules` and `CheckSchedule`, and the two other callers of
+`CheckSchedule` (startup, after wake) skip it too. Everything else keeps running: the AC /
+battery profile switch, the alerts, travel mode, Fan Boost's rules.
+
+When the time has passed (`CheckAutomationPause`, every poll, so also right after a start or a
+wake) or the user presses *Resume now*, `EndAutomationPause`:
+
+1. clears the date and saves;
+2. resets the battery rules' baseline (`_lastBattPct = -1`), so a threshold crossed during the
+   pause does not fire late; the rules are edge-triggered and act on the next crossing;
+3. calls `CheckSchedule(applyNow: true)`: the window that is running now is applied, exactly as
+   at startup;
+4. writes one line to the change history, and shows a card when the pause ended on its own.
+
+The pause is machine state, like travel mode: a settings import does not carry it over. The
+card (Settings → Automation, `BuildPause`) offers 2 hours, until tomorrow 8:00, 3 / 7 / 14 / 30
+days and a number of days of the user's own (1 to 365); while a pause runs it shows the end
+time and *Resume now*. `MainDeps.PauseAutomation` is the page's one call into the tray context.
+
+The card opens with an amber note, *What the pause does*, in three lines: what is paused, what
+keeps working (temperature alerts, the profile switch on AC / battery, travel mode, Fan Boost)
+and what happens when it ends. The note is `UI/Controls/NoteBox.cs`: one drawn control with the
+look of the *Restore Windows settings* block of the Windows power card (amber rail, tinted
+surface, title in the text colour, lines in amber), which takes the card's width and sets its own
+height from the wrapped text. Any card that has to say what its action does can use it.
+
+| Before | While a pause runs |
+|---|---|
+| ![The automation pause card: a length and the Pause button](images/automation_pause.png) | ![The card while a pause runs: the end time and Resume now](images/automation_paused.png) |
+
+### 90.4 Scenes as a file (roadmap #48)
+
+`SceneFile` (`Core/Scene.cs`). The file is JSON with an envelope, `{ "app": "GhostDeck",
+"kind": "scenes", "version": 1, "scenes": [ ... ] }`; unset scene fields are left out. A text
+without `kind: scenes` is not a scenes file and is refused, a settings export included.
+
+Import never replaces anything; it returns scenes to add. On the way in every scene:
+
+- gets a new id, so it cannot collide with a scene here and no hotkey follows it (hotkeys are
+  stored by scene id on the computer they were bound on);
+- gets a free name ("Gaming (2)"), trimmed and at most 60 characters; a nameless scene is dropped;
+- is held to the ranges `AppSettings` keeps for its own scenes (backlight 0-3, a managed charge
+  limit, refresh rate, brightness, a real profile name, a True Color profile id);
+- loses what belongs to the computer it came from: `RefreshTarget` (the display the rate was
+  picked for; without it the rate applies as on older scenes), a fan-curve preset or a crosshair
+  preset whose name does not exist here.
+
+A file holds at most 50 scenes and 512 KB. The Scenarios tab has *Import…* and *Export…* (all
+scenes); a scene card's right-click menu exports that one scene. A file that holds no scenes is
+answered with a GhostDeck card.
+
+![The scene cards with Add scene, Import and Export under them](images/scenes_import_export.png)
+
+### 90.5 The History charts as a PNG (roadmap #46)
+
+`StatusPage.ComposeHistoryPng` draws the chart cards with the very method the page uses
+(`DrawHistoryCharts`, shared with `RenderHistory`) onto a bitmap as wide as the page, in the
+current theme and time range, under one caption line: app version, model, firmware, date and
+time, range. The caption wraps on a narrow window. The bitmap is 24-bit: the charts' text is
+drawn through GDI (`TextRenderer`), which leaves the alpha channel of a 32-bit bitmap at zero,
+and the saved picture would have holes where the text is. The page's hit-test list for the
+cursor readout (`_histPlots`) is put back after the drawing, because the drawing adds to it.
+
+| The button | The saved picture |
+|---|---|
+| ![Status, History: PNG next to Export](images/history_png_button.png) | ![A saved History picture](images/history_png_export.png) |
+
+All six changes of this release on one sheet:
+
+![The six small things of 1.47 on one sheet](images/v147_six_things_sheet.png)
+
+**Checking.** Preview tool, mode `novbatch`: both forms of the temperature card, the History
+picture in both themes from synthetic samples, and a console run of the scenes file (round trip,
+what import drops, three texts that must be refused).
+
+---
+
+## 91. Disk writes: how much is written to each drive, and by what (Status → Disks, 1.48)
+
+The sixth view of the Status page answers two questions: how much is being written to each
+physical drive, and which folders, files and programs the bytes go to. The first is always on and
+costs next to nothing. The second is a switch on the page, off by default, because it runs a
+kernel trace session.
+
+### 91.1 Two sources
+
+**The drive's own counter (always).** Every 3 s (`SampleMs`) the worker thread asks each
+`\\.\PhysicalDriveN` for `IOCTL_DISK_PERFORMANCE` and takes the growth of `BytesWritten`. The first
+reading after a start counts as zero. The growth goes into three stores per drive: a ring of 60
+minutes (the line on the card, "Last hour"), hours for seven days, and days for thirty days. The
+rate shown is the growth over the time that really passed between two readings that worked. Once
+an hour, and when a drive appears, the NVMe health page is read
+(`IOCTL_STORAGE_QUERY_PROPERTY`, protocol-specific, log page 2): data units written since new and
+the drive's "percentage used". Every offset a driver reports is checked against the number of
+bytes it returned before anything is read from there.
+
+**The kernel session (with the switch on).** A real-time ETW session named `GhostDeck-DiskIo`, in
+system-logger mode with an identifier of its own, so it does not take the single "NT Kernel
+Logger". It has two modes:
+
+- *light*: `DISK_IO | DISK_FILE_IO`. Every disk write arrives with the disk number, the size and a
+  file key.
+- *full*: light plus `FILE_IO_INIT` (which process asks to write to a file) and `REGISTRY`. A full
+  window lasts 30 s and opens at most every five minutes, only while a file that wrote at least
+  16 MB in the last hour has no program yet, or (at most every 15 minutes) while a registry hive's
+  log keeps growing.
+
+Windows names a file only when it is opened, deleted, or listed. Files that were open before the
+session started are listed once: when the session stops. So the session is stopped and started
+again ("restart") to learn names: 15 s after the first start, then when 64 MB wait for a name (a
+minute apart at most), when 8 MB wait (five minutes apart), or every ten minutes. Bytes whose file
+is not named yet wait under their file key, kept apart by the day and the five-minute cell they
+were written in, and are booked there when the name arrives: a key written before and after
+midnight is split by day, and a part that has left the last hour by then counts for its day only.
+What still has no name when the session stops is booked as "written under no name"; a write with
+no file behind it goes there at once, on its own disk.
+
+Only the event layouts that were read from real events (Windows 11, build 26300) are decoded:
+8-byte pointers in the data, `DiskIo` and `FileIo` in versions 2 and 3, the registry in version 2.
+Any other record of these providers is counted and left alone. The callback never lets an
+exception out. Every session has a number, checked again inside every lock that changes the
+books and moved on under that lock: a callback that was waiting for the lock cannot write after
+its session was declared over.
+
+The session is stopped by its own handle. By name, only a session that answers a query with
+GhostDeck's identifier is stopped: one an earlier run left behind, or the session of this run
+after a stop by handle was refused. Closing the app gives the consumer 2 s; the window waits for
+the worker 8 s at most.
+
+### 91.2 The books
+
+Every byte of a disk write is credited to one record:
+
+| Record | What it is |
+| --- | --- |
+| a file, by its disk and its path | a file known by name, with the program seen writing to it |
+| `folder\*` | a folder's files that are no longer kept one by one |
+| `?` per disk | the file system's own small files that left the list, and writes under no name |
+| `*` per disk | folder sums that left the list |
+
+The list holds 4000 records in memory (`MaxFiles`). When it is full, the smallest files move into
+their folder's sum, so a folder's total holds. Every record carries its disk in its key, so the
+same path on a drive that took over a number (and a letter) is that drive's own record. A disk's
+rows therefore add up to that disk's own counter; what the counter has beyond them is shown as
+"Not assigned to any file", and files counted above the counter are shown as such.
+
+**The folder of a file** (`DiskWrites.GroupOf`) is three folders below the drive as a rule
+(`C:\ProgramData\NVIDIA Corporation\nvtopps`). A user's `AppData` goes down to the program's own
+folder (`...\AppData\Roaming\Opera Software`), a Store app to its package, a Steam library to the
+folder under `steamapps` and, for installed games, to the game. The file system's own files
+(`$LogFile`, `$Mft`, `System Volume Information`, the page file) are one group, the registry's
+hive files another.
+
+**Programs.** A program is attached to a file in a full window, from the process that asked to
+write to it; process 4 (Windows flushing someone else's data) names a file only when nobody else
+does. A folder's programs are shares of all the folder's bytes, shown with the share no program
+is known for, so a program seen on a small part of the bytes does not read as the folder's author.
+
+**The registry.** A hive's log file is written by Windows for whoever changes the registry, so
+the file events never name the cause. In a full window the registry's own events do: set value,
+delete value and delete key are counted per hive and program, with the key written to most. A
+change that Windows refused is not counted. The shares are from those short samples, not a full
+measurement, and the card says so.
+
+**Which drive.** Windows numbers drives anew at every start, and a USB drive's number goes to the
+next one plugged in. A drive is therefore known by its identity (model, serial number, size), and
+the history follows the drive: `Reconcile` runs at the start and once a minute, moves a known
+drive's history, its files, the files still open and the bytes still waiting for a name to its
+new number, and gives a drive that is not connected a number of GhostDeck's own (1000 and up).
+Such a drive has no card and keeps its history until it comes back or its thirty days are over.
+History goes to another number only when a serial number is part of the identity; a model and a
+size alone do not tell two drives apart.
+
+### 91.3 Time: ranges, the current file, the archive
+
+| Range | Read from |
+| --- | --- |
+| Hour | rings: 60 one-minute cells per drive, 12 five-minute cells per file |
+| Today, 7 days, 30 days | day buckets in the current file (and the archive, in the one case a range this short reaches back to the archive's marker: after the clock was set back) |
+| Year, All time | the days up to the archive's marker from the archive, the days after it from the current file |
+
+"Seven days" is today and the six days before it, for the drives' totals and the files' alike;
+"thirty days" is today and the 29 before it.
+
+**The current file**, `%AppData%\GhostDeck\disk-writes.json`, is written whole every ten minutes
+and when the app closes. That is why it holds thirty days and no more: its size, times six, is
+what the feature itself writes per hour. It keeps, per drive, the hours of seven days, the days of
+thirty, the minutes of the last hour and the drive's identity; the 600 largest files one by one
+with their program, their days and their last-hour cells; up to 300 folder sums; the per-disk
+sums; and up to 200 pairs of hive and program with three keys each.
+
+**The archive**, `%AppData%\GhostDeck\disk-writes-archive\YYYY-MM.json`, has no time limit. It
+holds, per day, each drive's total with the drive's identity, and per drive its 60 largest folders
+with up to three programs each; the rest of the day is one sum. No single files.
+
+**A day is in one place.** The current file has every day after a marker (`ArchThrough`, the last
+day the archive speaks for), the archive every day up to it. A day moves when it leaves the
+thirty kept in detail (`ArchiveOldDays`, on the worker: at the start, when the day changes, and
+with every save): it is written into its month's file, and only when that worked does the marker
+pass it and the list let it go, in one step under the lock a "Delete" needs. Every reader (the
+view, the totals, the programs, the bars moved back by weeks, the first day, the CSV) takes what
+the list has of its range and adds the archive's days up to the marker (`Through`) whenever the
+range starts on or before it (`Deep`): always for Year and All time, and for a shorter range only
+after the clock was set back, when the first of its days is in the archive alone. `Through` is
+the marker as it stands, whatever today's date is, so a day that has moved stays the archive's
+and stays in every range that covers it. The two never hold the same figures: the list lets a
+moved day go in the step that moves the marker, and a file that is read drops such days at once
+(`Fill` ends with `Prune`). What the list can still hold of a day the archive has is only what
+was written on it afterwards, under a clock set back, and that is added, not a copy.
+The list lets a day go only when the marker has passed it and it is not one of the thirty days by
+today's clock (`Moved`): what is written under a clock set far back is kept, and so is the record
+of a drive that is not connected while it has such a day. The current file says
+how its marker is meant (`ArchV` 2); a file without it is of a test build that copied a day to
+the archive the morning after: when it is read, its marker steps back to the last day before the
+thirty, and before the first day that build still owed the archive (`ArchDirty`).
+
+**The order of a pass.** All of it is one step under `_archIoLock`, the lock a "Delete" needs:
+1. the list is saved as it is, and the picture of the days to move is taken in the same look at
+   the list (`SaveNow` with `Picture`); the spare copy is made anew from that file. A list that
+   cannot be saved moves nothing;
+2. the months' files are written from the picture;
+3. the marker passes the days and the list lets them go;
+4. the list is saved again, now without those days (`_passSaved` tells the worker not to save it
+   once more).
+
+Because of step 1 the list's file never says less of a day than the month's file written from
+that picture. An app that ends between steps 2 and 4 starts from a list that still has the days
+and the old marker, does the pass again and writes the same day, never an older one over a newer
+one. Steps 2 to 4 are in one lock, so no "Delete" runs between the writing of a month and the
+save that says the list has let its days go. If the save of step 4 fails, the list's file is
+behind the marker (`_savedMarker`): the next save puts it right, and "Delete" of a month saves
+the list first (below).
+
+A day moves only as the picture of it was. Before the marker moves the pass looks at the list
+again (`DayMarks`: one number per day made of each drive's figure and identity and each file's
+bytes, path and program): a day that was booked on meanwhile, or whose file got its program
+meanwhile, does not move; the marker stops before it and the next pass writes that day again as
+it is then.
+
+What this rules out by construction: there are no two copies of a day to keep alike. A name that
+arrives after midnight (§91.2) finds its day still in the list, for thirty days. While a month is
+being written, readers go on taking its days from the list; from the moment the marker moves they
+take them from the archive, never from both and never from neither. A month's file may hold a day
+after the marker (the app ended between the write and the save of the list, or the file is of a
+test build that copied a day the next morning): the list speaks for that day, and the next pass
+writes the same day over itself, drive by drive (`KeepOthers`): what the picture has of a drive
+takes the place of what stood there, a drive the picture has nothing of keeps what was stored,
+and when its number is another drive's in the picture it keeps it under a number of its own. "The
+same drive" is one that says the same of itself under the same number, or a stored entry that
+says nothing (a day written before identities were kept). A stored drive that named itself is not
+replaced by one that says nothing, with one exception: when that one holds the very same figures
+(the drive's total and every folder, to the byte), it is the same day of the same drive written
+once more by a drive that did not describe itself this time, and the entry keeps the name it had.
+
+**A month that cannot be read is never replaced.** `ReadArchive` tells three cases apart: the
+file is not there (a new one may be started), it was read, or it is there and cannot be read (in
+use, damaged, written by a newer version). In the last case the file is left as it is and the
+pass ends there: its days and the days after them stay in the list, are counted from the list,
+and are tried again with every save. After sixty days (`ArchiveOwedDays`) such a day is given up,
+so the list does not grow without end; the test log says so. A sum made while a month could not
+be read is given but not kept, so the next question reads again.
+
+**Deleting.** A pass of the archiver and a "Delete" share one lock (`_archIoLock`), each from its
+first step to its last; the order of the locks is `_archIoLock`, then `_saveLock`, then the
+engine's lock.
+- A month: what its file held is gone for good, because nothing in the list can write it again.
+  For that the list goes first. The days of that month the list still has from before the last
+  thirty (days the archive could not take yet) are part of the month and go with it; and when the
+  list was changed by that, or its file on the disk is behind the marker, the list is saved
+  before the month's file is deleted. If that save fails, the month is not deleted and `Clear`
+  says so. A month is its file and what an interrupted write left beside it (`.json.tmp`), also
+  when only that is there: `Stored` lists it and "Delete" removes it. Days of that month that are
+  still inside the last thirty were never in the file: they are part of "current" and move to
+  the month's file when their time comes.
+- "Current": the list is emptied and its file written in one step, then the spare copy, a damaged
+  file set aside (below) and what an interrupted write left beside them (`.tmp`) are deleted. A
+  hold on the history (below) ends only when that write worked; a write that failed leaves the
+  file held as it was. A "Delete" that runs while the file is still being read at the start wins:
+  the reading counts the deletions (`_clears`) before it opens the file and again before the
+  file's content goes into the list, and does not use what it read when one ran in between.
+
+**The spare copy.** The current file is the only place the last thirty days are in, so:
+- every file is written beside its place, flushed to the disk and moved into it (`WriteWhole`):
+  a file is not changed in place, so it is the old one or the new one. This is one file at a time;
+  the month's file, the current file and the copy are not one transaction;
+- after a save the file is read back from the disk and, when it reads as a history file, copied to
+  `disk-writes.backup.json` (`SpareCopy`): when the copy is not of today, and whenever its marker
+  is not the current one. A copy from before days moved to the archive still has those days in its
+  list, and reading it back would write them into the archive once more, over what is there or
+  over a month deleted since; so the copy is made anew before days are written to the archive
+  and right after every move (both saves are part of the pass), and a copy that is behind and
+  cannot be made anew is deleted: none is better than one that would undo the archive. When the
+  file just written does not read back, the copy of before is left alone, whatever its marker:
+  it may be the only history that reads.
+
+**Reading the file at the start** (`Load`, `LoadFrom`, `Parse`). What counts as a history file is
+checked, not assumed: an object with `V` and the list of disks; an empty object is not an empty
+history. "Not there" is what the opening of the file itself says (the same for a month's file,
+`ReadArchive`): a check beforehand answers "no" also for a file that could not be looked at.
+- Not a history file (cut off, empty): moved to `disk-writes.damaged.json` (one is kept) and the
+  spare copy is read in its place; so is the spare copy when the file is not there.
+- In use by another program: asked for again for up to thirty seconds (this is the worker's first
+  step; an app that is being closed, by Windows or by "Exit", stops asking at its next try and
+  goes straight to its way out). Still in use then, or written by another version (`V` other than 1): it is a good file
+  this run cannot read. Nothing is read in its place and **nothing is written to the history in
+  this run** (`DiskWrites.HistoryHold`, "busy" or "version"): no save, no spare copy, no move to
+  the archive. The counting goes on in memory, and the view says in an amber line why it will not
+  be kept (`dw_hold_busy`, `dw_hold_version`). The same holds for a file that is not a history
+  file and cannot be moved aside, and for a spare copy that is in use or of another version when
+  it is the one to read. Deleting the current history in the view ends the hold, once the file
+  was replaced: that is a wish to replace the file.
+
+![The view when the history file could not be read at the start: an amber line says nothing is saved in this run](images/disks_history_hold.png)
+
+A history file that is cut off or gone therefore costs what was written since the last copy: a
+day at most while the copy can be made. The engine takes no backup of the archive's months: they
+are written when a day moves and read only after that. What is not covered: the copy that is
+behind could neither be made anew nor deleted, and the history file is damaged before the next
+save; a month deleted in that state can come back.
+
+**Every drive of a day carries its identity** in the archive, also when the drive's own counter
+showed nothing that day and only file bytes were counted. A number of an archived day goes to one
+drive at most (`NumberOn`, `Claims`). A drive with a serial number is found by its identity, under
+whatever number it had, and never takes a day's figures on its number alone. A drive without a
+serial number says only "this model, this size", and two such drives say the same: it is found
+under its own number, when the day does not name another drive there, and is not looked for under
+another number. Two drives of one model without serial numbers are therefore two drives in the
+archive as well; one of them under a new number shows its earlier days as "(not connected)".
+
+**Drives that are gone.** A drive that is not connected keeps its record, without a card, until
+the archive has every one of its days (thirty days on): until then the list is the only place
+they are in. What the archive holds of a drive the engine does not know now still counts in the
+programs of Year and All time and has its rows in the CSV, named by its model and "(not
+connected)" (`ArchiveSums`). The per-drive list shows connected drives only.
+
+### 91.4 The view
+
+One card per drive: the rate now, the last hour as a line with its caption and its highest
+minute, the last hour / today / since new, seven days as bars, the drive's wear, and a sentence on
+the endurance left. Under the cards a line says what the three colours of a day's figure mean:
+up to 30 GB, 30 to 100 GB, above (`DayTypicalBytes`, `DayHighBytes`). These are levels of "how
+much", not a verdict on the drive.
+
+![Status → Disks: a card per drive, the legend of the levels, the list by folder with one folder open](images/disks_view.png)
+
+**The bars** show seven days, the newest last. Two arrows in their caption move the window by
+seven days at a time; the caption then names the days ("16.11 - 22.11"), and "Today" brings the
+window back in one click. The last thirty days come from the current file, older days from the
+archive (`DiskWrites.Daily` with `back`); the left arrow stops at the first day ever counted
+(`FirstDay`).
+
+![The bars one week back: the caption names the days, "Today" brings the window back](images/disks_week_back.png)
+
+With more than one drive, a switch under the cards says whose week an arrow moves
+(`AppSettings.DiskWeeksTogether`, on by default): every drive's, so the same week is compared, or
+only the drive whose arrow was clicked. Together, the drives share one position
+(`_diskWeekShared`), so a drive plugged in later shows the same week at once, and the left arrow
+stops at the first day any drive has. Apart, each drive has its own (`_diskWeekBack`, drive number
+→ weeks back) and its own first day (`DiskWrites.FirstDay(disk)`); a position belongs to a drive,
+so another drive that takes the number starts on the current week. Flipping the switch keeps the
+picture: together starts from the week the first drive shows, apart from the week they shared.
+
+A change of week slides (`MoveDiskWeek`, 280 ms, ease-out): the bars of the week left behind move
+out and the new ones move in, towards the right when going back in time. The page's buffer is
+rendered with the new week at once; while the slide runs, the canvas paints the moving bars over
+the buffer (`DrawDiskAnim`, called from the canvas' `OnPaint` like the History cursor), and a
+15 ms timer invalidates only the bars' rectangles. A frame is therefore one small rectangle, not
+a render of the page. The scale goes from the one week's to the other's during the slide, so the
+two dashed marks glide. The moving figures and dates are drawn with
+`TextFormatFlags.PreserveGraphicsClipping` inside a clip of the bars' area (RENDERING §5.1). No
+slide when Windows has its interface animations off (`SystemInformation.UIEffectsEnabled`).
+
+![A frame in the middle of the slide between two weeks](images/disks_week_slide.png)
+
+**Endurance left** (`DiskLifeText`) comes from the drive's own figures: it has used *w* percent
+after *T* written, so the rest is *T* × (100 − *w*) / *w*. It is shown from 3 percent of wear up.
+The rate is the drive's own too: what its "written since new" grew by since GhostDeck first read
+it, over the days between. The drive counts every write, also while GhostDeck is not running, so
+the rate does not depend on how much of a day GhostDeck saw. From three days on, the sentence adds
+the year in which the wear figure reaches 100 % at that rate. It speaks of the figure, not of the
+drive lasting until a date: 100 percent is the maker's rated endurance, not the day the drive
+stops.
+
+**The list** has two parts for the range picked in its header.
+
+*Programs, all disks together* (`DiskWrites.Programs`): the ten programs that wrote most, each
+with the two folders it wrote to most, then one row for what was written to files whose program
+is not known. A program's bar is its share of everything the drives' own counters say was written
+in the range, and stops at full (file events can run a little ahead of the counter). The file
+system's own files are in neither figure: they are what every write drags along, whoever writes.
+A program is known only for a file that has written enough to be looked at in a full window
+(§91.1), and a file counts wholly for the first program seen writing to it; the line under the
+heading says so (`dw_progs_note`). The "not identified" row can be the largest one, and it stands
+alone when no program is known yet: it is shown so the ten figures are not read as the whole. For
+Year and All time the closed days come from the archive, which keeps the three largest programs
+of a folder, and drives that are gone count too (§91.3).
+
+![The programs that wrote most today, with where each writes](images/disks_programs.png)
+
+*Folders, disk by disk*: the drive's total, its eight largest folders (a click opens a folder's
+eight largest files), the other folders as one row that opens, the small files without names, and
+what no file accounts for. The "Share" bar is a row's part of the drive's total. For Year and All
+time the folders come from the archive and the files under them from the last thirty days.
+
+The menu behind "···" on a program's row and on a folder's row has a part about the alert, under
+the caption "Disk write alert": "Leave this program out" or "Leave this folder out" (once it is
+on the list of exceptions: "Watch it again"), and the way to the alert's settings, which says so
+when the alert is off (`AddDiskAlertLines`; §91.5). "Watch it again" takes off the row's own
+entry. A folder covered by an entry for a folder above it gets another line, "Watch again: remove
+the exception for <that folder>": that entry covers other folders too, so the line names what is
+removed. The alert is one switch for all programs; a row's menu only makes an exception. The
+menus open through `ThemedMenu.ShowNear`, so they stay on the screen the click was on
+(RENDERING §14).
+
+**Stored data** is the card under the list: what the current file and each month of the archive
+take on the disk, with Delete on each behind a question card, and a button that writes the picked
+range as CSV (`period`, `day`, `disk`, `folder`, `file`, `program`, `bytes`; the system's list
+separator; a `(disk total)` row per day and drive). `DiskWrites.Clear` returns what it could not
+delete (a file open in another program), and the view shows a card naming it instead of a
+deletion that did not happen. In the CSV the list gives what it has of the range's days, with
+their files, and the days up to the archive's marker come from the archive (folders only): the
+same days the view and the programs count; a drive that is not connected has its rows under its
+model and "(not connected)". "Current" is the current file with its spare copy (§91.3).
+
+### 91.5 The alert
+
+Off by default (`AppSettings.DiskAlertEnabled`), set in Settings → Automation, and working only
+while files are tracked: without tracking no program is known. The card there says so in an amber
+line when tracking is off.
+
+**What is compared.** Once a minute the worker adds up, for every program and every disk, what
+the program wrote to that disk in the last hour and today (`CheckAlert`). A file whose program is
+not known counts for its folder (`GroupOf`), so a folder is the subject when the program is not.
+The file system's own files and the small files kept under no folder are left out. Each sum is
+compared with two limits, one for the last hour and one for today (`DiskAlertHourGb` 5,
+`DiskAlertDayGb` 20; 0 turns a limit off). A limit is about one program on one disk, like the
+levels of the view, so the report can name a disk and every figure in it is of that disk and of
+one window. "Today" is the calendar day, the same day the list shows, not the last 24 hours; the
+setting is labelled "Daily limit (from midnight)". The settings reach the engine as one object
+swapped whole (`AlertConfig`), so a check never sees a new limit with the old list, and a check
+that finds the alert switched off reports and remembers nothing. A program's name is one program
+however it is spelled: the sums, the memory of reports and the exceptions all compare it without
+regard to case.
+
+**What is reported.** The subject furthest above its limit, once; the next one follows a minute
+later. A subject is not reported again the same day, on any disk. A report is remembered with
+its minute (`_alerted`, in the history file as `AlertedAt`) and written to the file at once, not
+with the next ten-minute save, so an app that ends badly does not report the same thing again.
+(The other side of that choice: the report is on record a moment before the card is shown, so an
+app that ends in that moment does not show that card after the restart; the line in the change
+history and the on-screen message are made in the same step as the card. A card still waiting in
+the queue when the app closes is not kept either.) It
+also counts for sixty minutes whatever the day: the last hour runs across midnight, and what was
+reported at 23:50 is still in it at 00:10; only the new day's own figure can be news in that hour.
+A file that was reported with its folder, before its program was known, remembers that report
+(`FileRec.ToldMin`, `ToldDay`, `ToldAt`, `ToldBytes`, `ToldHour`, kept in the history file): what
+the file had written that day by then; how much of it the report was about, which is all of it
+when the report was of the day and only the last hour's part when it was of the last hour; and
+how much of the last hour the report was about, which is the whole hour when the report was of
+the last hour and only today's part of it when the report was of the day. Once its program is
+known, the file's figure for today loses what was reported, and its last hour loses the part
+that was reported, never counting less than what was written after the report. The same bytes
+are not news twice; what was written earlier today and was not in an hour's report, what was
+written before midnight and was not in a day's report made just after it, and what a program
+writes to that folder later, still is.
+When both limits are passed, the report speaks of the last hour.
+`DiskWrites.Alert` is raised on the worker thread; `TrayContext.OnWriteAlert` posts it to the
+window thread and turns it into what the user chose: the on-screen message, the card, and always
+a line in the change history (`ChangeSource.Disk`). Nothing is stopped and nothing is sent.
+
+**What stays on the computer and what a report takes.** The alert's line in the change history
+holds the program's name and the file's path, and the list of exceptions holds folder paths; both
+can carry the Windows account's name. They are in `changelog.json`, the yearly history file and
+`settings.json`, and so in the settings' backups and in a settings file the user exports. The
+diagnostic package (Settings → Diagnostics, `--diag`), which is made to be attached to a report,
+takes cleaned copies instead of the two files (`Diagnostics.CleanSettings`, `CleanChangeLog`):
+the list of exceptions is replaced by its count (or by a note, when a file edited by hand holds
+something other than a list there), an alert's entry keeps its time and loses its text. A file
+that cannot be cleaned is left out of the package, with a note that names the kind of error only
+(an error's own text can carry the file's path), never sent as it is.
+The weekly statistics and the model report hold none of this.
+
+![The alert's card for a program: the sentence, the file written to most, two buttons](images/disks_alert_card.png)
+
+**The card** (`StatusPage.DiskAlertCard`, tag `//DISK-WRITE`, shown without taking the focus) has
+"Show details", which opens Status → Disks, and a button that puts the program or the folder on
+the list of exceptions. The corner cross only closes it. One card is open at a time
+(`TrayContext.ShowNextDiskAlertCard`): alerts can follow each other a minute apart, and cards
+opened at the same spot would hide each other. The next card opens when the one before it is
+closed; a card that waited two minutes or more starts with the time of its alert, because "the
+last hour" in its sentence is the hour as it was then. A subject put on the list of exceptions
+while its card waited gets no card.
+
+**Exceptions** (`DiskAlertSkip`, `DiskWrites.AlertSkipped`): a program by its name, with or
+without ".exe", in any case; a folder by its path, and a folder on the list covers the folders
+under it. A name never matches a folder and a path never matches a program. The list is edited in
+three places that write the same setting: the chips in Settings → Automation (`ChipList`, one
+drawn control; an entry longer than the card breaks into lines at the path's separators; Tab, the
+arrows, Delete and Enter work it from the keyboard), the card's button, and the row menus on
+Status → Disks. A change of the switch, a limit or the list goes to the engine through
+`MainDeps.DiskAlertChanged` (`TrayContext.ApplyDiskAlert`), not through the general "settings
+changed" pass. "+ Add" on the chips
+offers the programs seen writing in the last thirty days by name, largest first, so nobody has to
+guess a name; its last line asks for a name or a folder path by hand (`AddDiskAlertSkip`). The
+row menus' "settings" line opens Settings → Automation, brings the alert's card into view and
+flashes it (`MainDeps.OpenDiskAlertSettings`, `SettingsPage.FocusDiskAlert`).
+
+![Settings → Automation: the alert's card with its limits and the list of exceptions](images/disks_alert_settings.png)
+
+### 91.6 The Dashboard widgets
+
+Three widgets (`UI/Dash/Widgets/DiskWidgets.cs`), listed in the catalogue for every model. They
+read what the engine already holds in memory, at most every three seconds (the engine samples
+every three), and a click on any of them opens Status → Disks.
+
+| Type id | Name | Sizes | What it shows | Settings |
+| --- | --- | --- | --- | --- |
+| `core.diskToday` | Disk writes | 1x1, 2x1 | written to a disk since midnight, one number with its unit, "Today · Disk C" under it | disk, colour of the number, label |
+| `core.diskHours` | Disk writes, hours | 2x1, 4x1, 2x2, 4x2 | one bar per clock hour, the running hour on the right, the last sixty minutes as a figure | disk, hours in view (6, 12, 24, 48), colour of the bars, label |
+| `core.diskTop` | Writes the most | 2x1, 2x2, 4x1, 4x2 | the programs that wrote most (`DiskWrites.Programs`), a name, a figure and a bar per row, as many rows as fit | range (last hour, today, seven days), colour of the bars, label |
+
+![The three widgets: today's figure, the programs, the hours in two sizes](images/disks_dash_widgets.png)
+
+**The disk setting** is `sys` (the disk Windows is on, the default), `all`, or a drive letter;
+a letter that is not there now (an unplugged drive) shows the "nothing to show" note, and stays
+in the setting's row as "Disk E (not connected)". The number of `core.diskToday` takes the colour
+of the day's level for one disk (§91.4) and the plain text colour for "all disks", also when one
+disk is all there is.
+
+**The hours** come from the per-disk counter (`DiskWrites.HourlyOf`, seven days of clock hours),
+so the first two widgets work with file tracking off. The bars and the figure of the last sixty
+minutes are of one look at the same drives: the connected ones the setting stands for. The look
+is repeated at most every three seconds and at once when the clock hour changes; the hour it was
+taken in labels the bars. What decides a repaint is what is drawn: every bar's height in
+thousandths of the tallest, the two figures as written, the hour. A tile one row high has no room for the
+figure's own line and the scale's figure: the figure moves beside the title when it fits before
+the corner of the tile's menu button, else to the middle of the line under the bars. The cursor
+over a bar frames it and names its hour and figure (`FollowsPointer`, `PaintPointer`).
+
+**The programs** need file tracking; with it off the tile says which switch it needs
+(`dash_disk_need_track`). The bar is a row's part of the largest row. Working the list out reads
+every file the engine holds, so it is not done by the window thread: every copy of the widget
+shares one answer per range (`DiskWidgetData.Top`), refreshed on a pool thread at most every three
+seconds; a widget takes the last answer at once and repaints when a newer one has arrived. The
+very first answer of a range is worked out there too, so a tile can open empty for a moment and
+then fill in. Every answer has a number of its own, taken from the answer that is there when the
+new one is stored. With the switch on and the session
+refused (`TrackingError`), the rows are what was counted before, under an amber line that says
+tracking is not running.
+
+The type ids go into the weekly statistics like every widget's; their names for the statistics
+panel are `core.diskToday`, `core.diskHours`, `core.diskTop` in the panel's `WIDGET_NAMES`
+(20 kinds of 40 with them).
+
+### 91.7 Known limits
+
+- A file's last hour is 12 cells of five minutes, a drive's is 60 minutes.
+- The program of a file is the first one seen writing to it; bytes are not split between programs.
+- A registry file of one user and of another are told apart only by the pattern of the hive's
+  name.
+- On the owner's laptop the query by name answered with the session's own identifier on each of
+  nine starts (the test log's line `session query by name`); stopping a real orphaned session
+  through that query has not been exercised.
+- The drive reconciliation ran live with an external drive plugged in and a device taken away
+  (kept as a detached drive); two internal drives changing places was checked only in an isolated
+  probe with fabricated drives.
+- The alert was checked in the isolated probe (limits, order, once a day, exceptions) and its
+  card and settings in the preview tool. On the owner's laptop it fired three times on
+  5 December 2026 (two folders and one program, each for the last hour; the `alert:` lines of
+  the test log); the day's limit has not been passed on a real machine yet.
+- One GhostDeck at a time tracks files. The app's single-instance guard is per Windows session
+  (per signed-in user), and the kernel session has one name for all of them, so the copy that
+  tracks holds a mutex every session sees (`Global\GhostDeck_DiskIo_Owner`, `TakeOwnership`).
+  The mutex is held only while a session runs (and for the moment a leftover session is cleaned
+  up at the start): a copy with tracking switched off holds nothing. Another user's copy does not
+  start tracking while the first one tracks and does not stop a session by name; its view says
+  why and it tries again once a minute. The per-disk counters work in every copy. Two copies that
+  share one settings folder (the same Windows account signed in twice) are not kept apart in the
+  history file. This was read from the code and not tried with two signed-in users.
+- The system clock set back by a day or a few (a time zone, a correction) books on days the list
+  still has; nothing is lost, and the days that have moved to the archive stay in every range
+  that covers them. Set back by more than thirty days, what is written under the wrong date
+  lands on days the archive already speaks for: it is kept in the list and counted in every
+  range, added to what the archive has of those days, but it is not written to the archive, so
+  it leaves the history once those days are older than thirty by the clock; the rings of the
+  last hour are not rewound.
+- The list's file, the months' files and the spare copy are written one file at a time. One
+  interruption at any point of a pass or a "Delete" is covered (§91.3). Not covered are cases
+  that need two things to go wrong together, such as an interruption during a pass and a list's
+  file that is damaged at the next start, with a spare copy that could not be made anew before:
+  then an older day can be written over a newer one, or a month deleted in that state can come back.
+- When the session cannot be stopped (Windows refuses the stop), the copy gives up the mutex all
+  the same; a session left running then is cleaned up by the next copy that starts tracking.
+- A file's name that arrives more than thirty days after its bytes were written (a computer
+  asleep for a month) finds its day moved to the archive: those bytes stay out of the lists. The
+  drive's own totals are not affected, they are booked when they are read.
+- A drive without a serial number that comes back under another number does not take its earlier
+  days along, in the list or in the archive (they show as "(not connected)").
+- The week position on Status → Disks follows a drive by its model and rounded size: two drives
+  of one model and size share it.
+- The chips of the exceptions list assume a card at least 80 units wide and do not scroll the page
+  to the chip the keyboard moved to.
+- Entries in the list of exceptions are compared as text: another spelling of the same folder (a
+  short DOS name, a device path) is another entry.
+- Two drives of one model that give no serial number cannot be told apart; each keeps the history
+  of its number.
+- A future version of the three event providers is not decoded until its layout has been read
+  from real events; file tracking then shows less, and the test log says how many records.
+
+### 91.8 Where it lives
+
+| What | Where |
+| --- | --- |
+| counters, session, books, files, archive, export, clearing, the programs, the alert's check | `Core/DiskWrites.cs` |
+| the view, the week slide, the alert's card | `UI/StatusDisks.cs` (drawn on the Status canvas), the sub-tab in `UI/StatusPage.cs` |
+| the Dashboard widgets | `UI/Dash/Widgets/DiskWidgets.cs`, registered in `UI/Dash/DashRegistry.cs` |
+| the alert's settings | `SettingsPage.BuildDiskAlert` (Settings → Automation), the chips in `UI/Controls/ChipList.cs` |
+| the switches | `AppSettings.DiskTrackFiles` (off by default), `DiskWeeksTogether`, `DiskAlert*`; `TrayContext` starts and stops the engine, hands it the alert's limits and keeps both in step with imported settings |
+| texts | `Core/Lang.cs`, keys `dw_*` (the view) and `da_*` (the alert) |
+| test log | `%AppData%\GhostDeck\disk-writes.log`, written by builds x.y.90 and up; at 2 MB it becomes `disk-writes.log.old` and a new one starts |

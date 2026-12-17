@@ -44,6 +44,7 @@ public sealed class MainDeps
     public required Action StartReportWizard { get; init; }    // interim: report wizard dialog
     public required Action<int> SetChargeLimit { get; init; }  // 0 = off, else 60/80/100
     public required Action<int> SetTravelDays { get; init; }   // >0 = charge to 100% until today+N; 0 = end now (previous limit returns)
+    public Action<DateTime>? PauseAutomation { get; init; }    // (roadmap #75) schedule and battery rules sleep until this moment; MinValue = resume now
     public required Action<bool> SetAutoSwitch { get; init; }
     public required Func<bool> CoolerBoost { get; init; }          // current Cooler Boost (max fans) state
     public required Action<bool> SetCoolerBoost { get; init; }     // turn Cooler Boost on/off (gated on writable)
@@ -62,6 +63,8 @@ public sealed class MainDeps
     public required Func<int> MicState { get; init; }              // 1 = on, 0 = muted, -1 = no recording device
     public required Action<bool> SetMic { get; init; }
     public required Action OpenScenSettings { get; init; }         // gear on Scenarios -> Settings visibility card (flashed)
+    public Action? OpenDiskAlertSettings { get; init; }            // a row menu on Status → Disks -> Settings → Automation, the disk write alert's card (flashed)
+    public Action? DiskAlertChanged { get; init; }                 // the disk write alert's switch, limits or list of exceptions changed: hand them to the engine (nothing else follows from them)
     public required Action<SceneDef> RunScene { get; init; }       // (#21) apply a scene now
     public required Func<bool> HasFanCurve { get; init; }          // model exposes editable fan-curve tables
     public required Action PanicReset { get; init; }               // one press back to a safe stock state

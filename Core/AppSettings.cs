@@ -125,6 +125,9 @@ public sealed class AppSettings
     // comes back on its own. MinValue = not active. Any explicit limit change cancels it.
     public DateTime TravelUntil { get; set; } = DateTime.MinValue;
     public int TravelPrevLimit { get; set; }
+    // ---- Automation pause (roadmap #75): the scene schedule and the battery rules do nothing
+    // until this moment, then come back on their own. MinValue = not paused.
+    public DateTime AutomationPausedUntil { get; set; } = DateTime.MinValue;
     public bool StatusOnTop { get; set; } = false;                     // okno Status "zawsze na wierzchu"
     public bool ExperimentalEnabled { get; set; } = false;             // LEGACY pre-1.36 global flag; migrated to ExperimentalWriteFw on startup, never written back as true
     public List<string> ExperimentalWriteFw { get; set; } = new();     // per-model consent: firmware prefixes the owner explicitly allowed writes for
@@ -272,6 +275,24 @@ public sealed class AppSettings
     // (#51) auto-wylaczenie Fan Boost po N SEKUNDACH (0 = bez limitu, jak dotad).
     // UI: presety 30 s / 1 / 2 / 3 / 5 / 10 / 15 min + wlasna wartosc w minutach (do 120).
     public int FanBoostSeconds { get; set; }
+    // (roadmap #37) Fan Boost off once the laptop has cooled: the hotter of CPU and GPU below this
+    // many °C (0 = off). The timer above stays the upper limit when both are set.
+    public int FanBoostUntilTemp { get; set; }
+
+    // ---- Disk writes (Status → Disks). The per-disk totals always run; listing the files and
+    // programs behind them needs a kernel ETW session, so it is a switch, off by default.
+    public bool DiskTrackFiles { get; set; }
+    // the arrows over a disk's seven-day bars move every disk's week together (true) or only that disk's
+    public bool DiskWeeksTogether { get; set; } = true;
+    // ---- Disk write alert: opt-in like the temperature alerts. One program (or, where the program
+    // is not known, one folder) passes a limit for the last hour or for today; once a day for the
+    // same one. Needs file tracking. The limits are in GB, 0 = that limit is off.
+    public bool DiskAlertEnabled { get; set; }
+    public int DiskAlertHourGb { get; set; } = 5;
+    public int DiskAlertDayGb { get; set; } = 20;
+    public bool DiskAlertOsd { get; set; } = true;
+    public bool DiskAlertCard { get; set; } = true;
+    public List<string> DiskAlertSkip { get; set; } = new();           // program names and folder paths the alert leaves alone
 
     // ---- karta "Zasilanie Windows" (#141; roadmapa #109 + #36) ----
     // (discussion #101) kolejnosc profili widziana przez uzytkownika: klucze profili; pusta = standardowa.
@@ -706,6 +727,10 @@ public sealed class AppSettings
         if (TempAlertDegrees is < 60 or > 105) TempAlertDegrees = 90;
         if (TempAlertSeconds is < 3 or > 120) TempAlertSeconds = 10;
         if (SsdAlertDegrees is < 45 or > 90) SsdAlertDegrees = 70;
+        if (DiskAlertHourGb is < 0 or > 1000) DiskAlertHourGb = 5;
+        if (DiskAlertDayGb is < 0 or > 10000) DiskAlertDayGb = 20;
+        DiskAlertSkip ??= new();
+        DiskAlertSkip = DiskAlertSkip.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(200).ToList();
         if (TravelPrevLimit != 0 && !ChargeManaged(TravelPrevLimit)) TravelPrevLimit = 0;
         if (!ChargeManaged(ChargeCustom)) ChargeCustom = 70;
         if (OsdSeconds is < 1 or > 15) OsdSeconds = 3;
@@ -832,6 +857,7 @@ public sealed class AppSettings
         // charge limit, so a revert pending from before the import no longer applies.
         TravelUntil = DateTime.MinValue;
         TravelPrevLimit = 0;
+        AutomationPausedUntil = DateTime.MinValue;   // a pause belongs to the machine it was set on
         StatusOnTop = src.StatusOnTop;
         ExperimentalEnabled = src.ExperimentalEnabled;
         ExperimentalWriteFw = new List<string>(src.ExperimentalWriteFw ?? new());
@@ -879,6 +905,15 @@ public sealed class AppSettings
         StartupProfile = src.StartupProfile;
         RestoreCurveOnResume = src.RestoreCurveOnResume;   // preferencja tak; sama krzywa (Curve*) zostaje lokalna
         FanBoostSeconds = src.FanBoostSeconds;
+        FanBoostUntilTemp = src.FanBoostUntilTemp;
+        DiskTrackFiles = src.DiskTrackFiles;
+        DiskWeeksTogether = src.DiskWeeksTogether;
+        DiskAlertEnabled = src.DiskAlertEnabled;
+        DiskAlertHourGb = src.DiskAlertHourGb;
+        DiskAlertDayGb = src.DiskAlertDayGb;
+        DiskAlertOsd = src.DiskAlertOsd;
+        DiskAlertCard = src.DiskAlertCard;
+        DiskAlertSkip = new List<string>(src.DiskAlertSkip ?? new());
         PowerModeSync = src.PowerModeSync;
         PowerModePrev = src.PowerModePrev;
         PowerModeMap = new Dictionary<string, int>(src.PowerModeMap);
@@ -993,6 +1028,7 @@ public sealed class AppSettings
             OsdSeconds = OsdSeconds,
             TravelUntil = TravelUntil,
             TravelPrevLimit = TravelPrevLimit,
+            AutomationPausedUntil = AutomationPausedUntil,
             RefreshSwitchEnabled = RefreshSwitchEnabled,
             RefreshOnAC = RefreshOnAC,
             RefreshOnBattery = RefreshOnBattery,
@@ -1016,6 +1052,15 @@ public sealed class AppSettings
             StartupProfile = StartupProfile,
             RestoreCurveOnResume = RestoreCurveOnResume,
             FanBoostSeconds = FanBoostSeconds,
+            FanBoostUntilTemp = FanBoostUntilTemp,
+            DiskTrackFiles = DiskTrackFiles,
+            DiskWeeksTogether = DiskWeeksTogether,
+            DiskAlertEnabled = DiskAlertEnabled,
+            DiskAlertHourGb = DiskAlertHourGb,
+            DiskAlertDayGb = DiskAlertDayGb,
+            DiskAlertOsd = DiskAlertOsd,
+            DiskAlertCard = DiskAlertCard,
+            DiskAlertSkip = new List<string>(DiskAlertSkip),
             PowerModeSync = PowerModeSync,
             PowerModePrev = PowerModePrev,
             BoostAttrOriginal = BoostAttrOriginal,

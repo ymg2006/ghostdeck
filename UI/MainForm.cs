@@ -30,6 +30,7 @@ public sealed class MainForm : Form
         Text = "GhostDeck";
         Icon = TrayIconFactory.AppIcon();
         FormBorderStyle = FormBorderStyle.Sizable;
+        WindowChrome.Track(this);   // the title bar and the scroll bars follow the theme
         AutoScaleMode = AutoScaleMode.Dpi;
         // The minimum is 900 x 620 at 100 %. Auto-scaling only rescales it on a DPI CHANGE (a move
         // to another monitor); a window first opened on a 200 % screen kept the 100 % minimum and
@@ -316,6 +317,13 @@ public sealed class MainForm : Form
         _version.Visible = _version.Left >= _tabsRight;
     }
 
+    /// <summary>A row menu on Status → Disks: jump to Settings → Automation and flash the disk write alert's card.</summary>
+    public void FocusDiskAlert()
+    {
+        ShowTab(MainTab.Settings);
+        if (_pages.TryGetValue(MainTab.Settings, out var p) && p is SettingsPage sp) sp.FocusDiskAlert();
+    }
+
     /// <summary>Gear on the Scenarios tab: jump to Settings → General and flash the visibility card.</summary>
     public void FocusScenVisibility()
     {
@@ -462,6 +470,13 @@ public sealed class MainForm : Form
         if (_pages.TryGetValue(MainTab.Status, out var p) && p is StatusPage sp) sp.ShowGaming();
     }
 
+    /// <summary>Open Status on the Disks sub-tab (the disk write alert's "Show details").</summary>
+    public void ShowStatusDisks()
+    {
+        ShowTab(MainTab.Status);
+        if (_pages.TryGetValue(MainTab.Status, out var p) && p is StatusPage sp) sp.ShowDisks();
+    }
+
     /// <summary>Open Status on the change-history sub-tab (tray menu, jump list).</summary>
     public void ShowStatusLog()
     {
@@ -471,7 +486,21 @@ public sealed class MainForm : Form
 
     public void RefreshActive()
     {
+        // not while minimized: nobody sees the page, and OnResize refreshes it when the window comes back
+        if (WindowState == FormWindowState.Minimized) return;
         if (_pages.TryGetValue(_active, out var p) && p.Visible) p.LiveRefresh();
+    }
+
+    // The pages stop their periodic hardware reads while the window is minimized
+    // (ThemedPage.OnScreen); the shown one is refreshed once when the window comes back, so it
+    // does not wait for its next tick with old values.
+    private bool _wasMinimized;
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        bool min = WindowState == FormWindowState.Minimized;
+        if (_wasMinimized && !min) RefreshActive();
+        _wasMinimized = min;
     }
 
     /// <summary>True while the fan-curve editor is actively driving the EC (see FanCurvePage).</summary>

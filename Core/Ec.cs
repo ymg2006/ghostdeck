@@ -64,7 +64,88 @@ public static class Ec
     {
         _inst?.Dispose(); _inst = null;
         _pkg?.Dispose(); _pkg = null;
+        ForgetLocked();
     }
+
+    // ---------------- one read, many readers ----------------
+    // Every EC byte is one WMI call. On the machine this was measured on (Windows 11 26H2,
+    // build 26300) each call into a WMI provider was followed by a value set and deleted under
+    // HKLM\SOFTWARE\Microsoft\Wbem\Tracing\Providers, and with the app closed those changes
+    // stopped; how many bytes of registry log that costs was not isolated. Fewer calls is the
+    // part the app controls.
+    // The tray poll, the overlay, the Status page, the Dashboard and the live fan view ask for
+    // the same bytes within the same seconds. A reader that only SHOWS or FOLLOWS a value opens
+    // a Shared scope; inside it a byte read from the hardware less than the scope's age ago is
+    // answered from memory. Everything else reads the hardware as before: a read-modify-write,
+    // a test that watches a fan answer, a dump. Any write through this class forgets all of it,
+    // so a read-back after a write is never an old value.
+    public const int SharedMs = 2500;
+    private static readonly long[] _seenAt = new long[256];   // Environment.TickCount64 of the last hardware read; 0 = none
+    private static readonly byte[] _seenVal = new byte[256];
+    [ThreadStatic] private static int _sharedMs;               // > 0 on this thread: inside a Shared scope of that age
+    // The hardware sample (ReadHw) has three kinds of bytes, and a scope may give each its own
+    // age: temperatures (the scope's age), the fans' duty and speed, and the bytes that only
+    // change when something is switched (the charge limit). 0 = the scope's age.
+    [ThreadStatic] private static int _sharedFansMs, _sharedStateMs;
+    // A wide tachometer is one number in two bytes. It is remembered as a pair, published only
+    // by the read that fetched both halves one after the other; a single-byte read elsewhere (a
+    // dump, a byte view) never refreshes half of it.
+    private static readonly long[] _pairAt = new long[256];
+    private static readonly int[] _pairVal = new int[256];
+    private static long _sent, _saved;
+
+    // caller holds _wmiLock: nothing read so far may be handed out again
+    private static void ForgetLocked()
+    {
+        Array.Clear(_seenAt);
+        Array.Clear(_pairAt);
+    }
+
+    /// <summary>Until disposed, reads on this thread go to the hardware, also inside a Shared scope.</summary>
+    public static SharedScope Fresh() => Shared(0, 0, 0);
+
+    /// <summary>Hardware reads sent (WMI calls) and reads answered from memory since the start.</summary>
+    public static (long Sent, long Saved) ReadCounters => (Interlocked.Read(ref _sent), Interlocked.Read(ref _saved));
+
+    /// <summary>
+    /// For a reader that shows or follows values: until the scope is disposed, reads on this
+    /// thread may be answered from a hardware read at most <paramref name="maxAgeMs"/> old.
+    /// </summary>
+    public static SharedScope Shared(int maxAgeMs = SharedMs) => Shared(maxAgeMs, 0, 0);
+
+    /// <summary>
+    /// The same, with separate ages for the parts of the hardware sample: used while nothing of
+    /// the app is on screen, where the fans and the switched states are asked for less often
+    /// than the temperatures.
+    /// </summary>
+    public static SharedScope Shared(int maxAgeMs, int fansAgeMs, int stateAgeMs)
+    {
+        var scope = new SharedScope(_sharedMs, _sharedFansMs, _sharedStateMs);
+        _sharedMs = maxAgeMs;
+        _sharedFansMs = fansAgeMs;
+        _sharedStateMs = stateAgeMs;
+        return scope;
+    }
+
+    public readonly struct SharedScope : IDisposable
+    {
+        private readonly int _before, _fans, _state;
+        internal SharedScope(int before, int fans, int state) { _before = before; _fans = fans; _state = state; }
+        public void Dispose() { _sharedMs = _before; _sharedFansMs = _fans; _sharedStateMs = _state; }
+    }
+
+    /// <summary>The read of a read-modify-write: always the hardware, also inside a Shared scope.</summary>
+    private static byte ReadFresh(byte addr)
+    {
+        int before = _sharedMs;
+        _sharedMs = 0;
+        try { return ReadRaw(addr); }
+        finally { _sharedMs = before; }
+    }
+
+    // caller holds _wmiLock
+    private static bool SeenLocked(byte addr, int maxAgeMs) =>
+        _seenAt[addr] != 0 && Environment.TickCount64 - _seenAt[addr] < maxAgeMs;
 
     /// <summary>Force a reconnect on the next EC call (used after sleep/resume).</summary>
     public static void DropSession() { lock (_wmiLock) DropLocked(); EcBlocks.DropCache(); }
@@ -94,20 +175,58 @@ public static class Ec
         WithSession<object?>((i, p) => { body(i, p); return null; });
 
     /// <summary>Read one EC byte (own session handling).</summary>
-    private static byte ReadRaw(byte addr) =>
-        _backup is { } b ? BackupRead(b, addr) : WithSession((inst, pkg) => ReadWith(inst, pkg, addr));
+    private static byte ReadRaw(byte addr)
+    {
+        if (_backup is { } b) return BackupRead(b, addr);
+        int age = _sharedMs;
+        if (age > 0)
+        {
+            lock (_wmiLock)
+            {
+                if (SeenLocked(addr, age)) { _saved++; return _seenVal[addr]; }
+            }
+        }
+        return WithSession((inst, pkg) => ReadWith(inst, pkg, addr));
+    }
 
     /// <summary>Write one EC byte (own session handling).</summary>
     private static void WriteRaw(byte addr, byte val)
     {
-        if (_backup is { } b)
+        // the write and its count are one step under the lock every write takes, so a count read
+        // under that lock is the count of the writes that have gone through, no more and no less
+        lock (_wmiLock)
         {
-            if (!b.Slots.TryGetValue(addr, out var slot))
-                throw new EcPathException($"Register 0x{addr:X2} is not available on the backup WMI path.");
-            BackupWrite(slot, val);
-            return;
+            if (_backup is { } b)
+            {
+                if (!b.Slots.TryGetValue(addr, out var slot))
+                    throw new EcPathException($"Register 0x{addr:X2} is not available on the backup WMI path.");
+                BackupWrite(slot, val);
+            }
+            else WithSession((inst, pkg) => WriteWith(inst, pkg, addr, val));
+            _writesTo[addr]++;
         }
-        WithSession((inst, pkg) => WriteWith(inst, pkg, addr, val));
+    }
+
+    // How many writes to each register went through in this run, whoever asked for them (a
+    // profile's recipe, the curve editor, a switch). A write that is still owed to a register (the
+    // fan mode after Fan Boost) is out of date once this number has moved: something set it since.
+    private static readonly int[] _writesTo = new int[256];
+    public static int WritesTo(byte addr) { lock (_wmiLock) return _writesTo[addr]; }
+
+    /// <summary>
+    /// Writes a fan mode that was owed, but only when nothing has written the fan mode register
+    /// since <paramref name="mark"/> (its <see cref="WritesTo"/> then). The look at the count and
+    /// the write are one step, so a newer setting cannot slip in between and be written over.
+    /// False = something set the fan mode since: nothing was written.
+    /// </summary>
+    public static bool SetFanModeIfUnchanged(DeviceProfile dev, byte value, int mark)
+    {
+        lock (_wmiLock)
+        {
+            if (_writesTo[dev.FanMode] != mark) return false;
+            SetFanMode(dev, value);
+            return true;
+        }
     }
 
     // ---------------- backup WMI path (data blocks) ----------------
@@ -301,7 +420,11 @@ public static class Ec
         p["Bytes"] = bytes;
         using var inParams = inst.GetMethodParameters("Set_Data");
         inParams["Data"] = p;
-        inst.InvokeMethod("Set_Data", inParams, null);
+        // a write changes what the controller holds, and not only at this address (a mode byte
+        // moves the fans): nothing read before it may be handed out again, also when it fails half-way
+        ForgetLocked();
+        try { inst.InvokeMethod("Set_Data", inParams, null); }
+        finally { ForgetLocked(); }
     }
 
     private static byte ReadWith(ManagementObject inst, ManagementClass pkg, byte addr)
@@ -312,9 +435,14 @@ public static class Ec
         p["Bytes"] = bytes;
         using var inParams = inst.GetMethodParameters("Get_Data");
         inParams["Data"] = p;
+        // every caller is inside WithSession, so _wmiLock is held here
+        _sent++;   // counted when the call is made: a call that throws was still sent
         using var outParams = inst.InvokeMethod("Get_Data", inParams, null);
         var outPkg = (ManagementBaseObject)outParams["Data"];
-        return ((byte[])outPkg["Bytes"])[1];
+        byte v = ((byte[])outPkg["Bytes"])[1];
+        _seenVal[addr] = v;
+        _seenAt[addr] = Environment.TickCount64;
+        return v;
     }
 
     public static string ReadFirmware() => _backup != null ? _firmwareCache ?? "" : ProbeFirmware().Firmware;
@@ -590,7 +718,7 @@ public static class Ec
             {
                 if (addr == SuperBattAddr)
                 {
-                    byte cur = ReadRaw(addr);
+                    byte cur = ReadFresh(addr);
                     WriteRaw(addr, (byte)((cur & ~SuperBattMask) | (val & SuperBattMask)));
                 }
                 else WriteRaw(addr, val);
@@ -607,13 +735,21 @@ public static class Ec
     public static bool GetCoolerBoost(DeviceProfile dev) =>
         (ReadRaw(dev.CoolerBoost) & dev.CoolerBoostMask) != 0;
 
-    public static void SetCoolerBoost(DeviceProfile dev, bool on)
+    /// <summary>
+    /// Reads the bit and writes it in one step. True = this call changed it. False = it was in the
+    /// asked state already and nothing was written: for "off" that means Fan Boost ended somewhere
+    /// else (the fan key, the vendor's app), and whatever belongs to "my boost is over" (putting the
+    /// fan mode back) is not the caller's to do.
+    /// </summary>
+    public static bool SetCoolerBoost(DeviceProfile dev, bool on)
     {
         lock (_wmiLock)
         {
-            byte cur = ReadRaw(dev.CoolerBoost);
+            byte cur = ReadFresh(dev.CoolerBoost);
+            if (((cur & dev.CoolerBoostMask) != 0) == on) return false;
             byte next = on ? (byte)(cur | dev.CoolerBoostMask) : (byte)(cur & ~dev.CoolerBoostMask);
             WriteRaw(dev.CoolerBoost, next);
+            return true;
         }
     }
 
@@ -651,7 +787,7 @@ public static class Ec
     {
         lock (_wmiLock)
         {
-            byte cur = ReadRaw(addr);
+            byte cur = ReadFresh(addr);
             byte next = set ? (byte)(cur | mask) : (byte)(cur & ~mask);
             WriteRaw(addr, next);
         }
@@ -662,19 +798,42 @@ public static class Ec
         try
         {
             var shift = ReadRaw(dev.ShiftMode);
-            if (shift == dev.ShiftTurboValue) return ProfileId.Extreme;
-            // A board's fourth shift value sits on top of the turbo state rather than beside it, so
-            // it reports as Extreme. Without this the comfort branch below would claim it, and the
-            // 3 s poll would log a profile change every time the vendor software set that mode.
-            if (dev.FourthMode is { } fm && shift == fm.ShiftValue) return ProfileId.Extreme;
-            if (shift == dev.ShiftEcoValue) return ProfileId.SuperBattery;
             // comfort shift -> Silent vs Balanced is told apart ONLY by the fan byte (0x34 is the
             // same in both). 0x1D = Silent; anything else (0x0D auto, or 0x8D custom curve) = Balanced.
             // This is correct by design: a custom curve overwrites 0x1D, which really does drop the
             // Silent power policy, so the machine genuinely becomes Balanced + custom fans.
-            return ReadRaw(dev.FanMode) == dev.FanSilentValue ? ProfileId.Silent : ProfileId.Balanced;
+            return ByShift(dev, shift) ?? (ReadRaw(dev.FanMode) == dev.FanSilentValue ? ProfileId.Silent : ProfileId.Balanced);
         }
         catch { return ProfileId.Balanced; }
+    }
+
+    // The profiles the shift byte names by itself; null = comfort shift (Silent or Balanced).
+    private static ProfileId? ByShift(DeviceProfile dev, byte shift)
+    {
+        if (shift == dev.ShiftTurboValue) return ProfileId.Extreme;
+        // A board's fourth shift value sits on top of the turbo state rather than beside it, so
+        // it reports as Extreme. Without this the comfort branch would claim it, and the
+        // 3 s poll would log a profile change every time the vendor software set that mode.
+        if (dev.FourthMode is { } fm && shift == fm.ShiftValue) return ProfileId.Extreme;
+        if (shift == dev.ShiftEcoValue) return ProfileId.SuperBattery;
+        return null;
+    }
+
+    /// <summary>
+    /// The profile and the fan-mode byte it was told from, both read in this call. False when a
+    /// read failed: <see cref="GetCurrent"/> answers Balanced then, which a caller that acts on a
+    /// CHANGE of profile must not take for one.
+    /// </summary>
+    public static bool TryGetCurrent(DeviceProfile dev, out ProfileId id, out byte fanMode)
+    {
+        id = ProfileId.Balanced; fanMode = 0;
+        try
+        {
+            fanMode = ReadRaw(dev.FanMode);
+            id = ByShift(dev, ReadRaw(dev.ShiftMode)) ?? (fanMode == dev.FanSilentValue ? ProfileId.Silent : ProfileId.Balanced);
+            return true;
+        }
+        catch { return false; }
     }
 
     // "Hardware readings unavailable": when the current run of refused reads began (UTC ticks),
@@ -743,13 +902,24 @@ public static class Ec
             // Fan duty is a raw PWM value; the ceiling for display is the model's own speed scale
             // (boards with a curve honour values above 100 - MSI Center's sliders go to 150).
             int dutyCap = dev.FanCurve?.MaxFanPct ?? 100;
-            int cpuF = Math.Min(dutyCap, (int)ReadRaw(dev.CpuFan));
-            int gpuF = Math.Min(dutyCap, (int)ReadRaw(dev.GpuFan));
-            int chg = ReadRaw(dev.ChargeCtrl) & 0x7F;
-            int cpuRpm = dev.CpuRpmAddr16 != 0 ? RpmFromWide(dev.CpuRpmAddr16, dev.RpmConst)
+            // inside a Shared scope the fans and the charge limit may have their own, longer ages
+            int live = _sharedMs;
+            int fansAge = live > 0 && _sharedFansMs > live ? _sharedFansMs : live;
+            int stateAge = live > 0 && _sharedStateMs > live ? _sharedStateMs : live;
+            int cpuF, gpuF, chg, cpuRpm, gpuRpm;
+            try
+            {
+                _sharedMs = fansAge;
+                cpuF = Math.Min(dutyCap, (int)ReadRaw(dev.CpuFan));
+                gpuF = Math.Min(dutyCap, (int)ReadRaw(dev.GpuFan));
+                cpuRpm = dev.CpuRpmAddr16 != 0 ? RpmFromWide(dev.CpuRpmAddr16, dev.RpmConst)
                                                : RpmFrom(dev.CpuRpmAddr, dev.RpmConst);
-            int gpuRpm = dev.GpuRpmAddr16 != 0 ? RpmFromWide(dev.GpuRpmAddr16, dev.RpmConst)
+                gpuRpm = dev.GpuRpmAddr16 != 0 ? RpmFromWide(dev.GpuRpmAddr16, dev.RpmConst)
                                                : RpmFrom(dev.GpuRpmAddr, dev.RpmConst);
+                _sharedMs = stateAge;
+                chg = ReadRaw(dev.ChargeCtrl) & 0x7F;
+            }
+            finally { _sharedMs = live; }
             string fw = WithSession((inst, _) => ReadFirmware(inst));
             return new HwSnapshot(cpuT, gpuT, cpuF, gpuF, chg, fw, cpuRpm, gpuRpm);
         }
@@ -805,7 +975,27 @@ public static class Ec
     private static int RpmFromWide(byte addr, int rpmConst)
     {
         if (addr == 0) return 0;
-        int raw = (ReadRaw(addr) << 8) | ReadRaw((byte)(addr + 1));
+        int raw;
+        lock (_wmiLock)
+        {
+            // The pair is one number, remembered as one (_pairVal): it is answered from memory only
+            // when THIS reader fetched both halves, one right after the other, recently enough.
+            // The per-byte memory is not used for it: another reader may have refreshed one half.
+            int age = _sharedMs;
+            if (_backup == null && age > 0 && _pairAt[addr] != 0 && Environment.TickCount64 - _pairAt[addr] < age)
+            {
+                _saved += 2;
+                raw = _pairVal[addr];
+            }
+            else
+            {
+                int before = _sharedMs;
+                _sharedMs = 0;
+                try { raw = (ReadRaw(addr) << 8) | ReadRaw((byte)(addr + 1)); }
+                finally { _sharedMs = before; }
+                if (_backup == null) { _pairVal[addr] = raw; _pairAt[addr] = Environment.TickCount64; }
+            }
+        }
         if (raw == 0) return 0;
         int rpm = rpmConst / raw;
         return rpm <= MaxPlausibleRpm ? rpm : 0;

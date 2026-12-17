@@ -42,8 +42,13 @@ public sealed class FanLiveFeed : IDisposable
         _dev = dev;
         _enabled = enabled;
         _timer = new System.Windows.Forms.Timer { Interval = intervalMs };
-        _timer.Tick += (_, _) => Poll();
+        _timer.Tick += (_, _) => { if (TickWhen?.Invoke() != false) Poll(); };
     }
+
+    /// <summary>Asked on every timer tick (UI thread): false skips that tick. The owner uses it to
+    /// stop the periodic reads while its window is minimized; <see cref="Poll"/> called directly
+    /// (the read after a write) is not affected.</summary>
+    public Func<bool>? TickWhen { get; set; }
 
     public void Start() { _timer.Start(); Poll(); }
     public void Stop() => _timer.Stop();
@@ -67,6 +72,9 @@ public sealed class FanLiveFeed : IDisposable
             FanLiveSample? s = null;
             try
             {
+                // a view of live values: shares the hardware reads of the last seconds; a write
+                // through the app forgets them, so the "read now, after a write" case stays fresh
+                using var shared = Ec.Shared();
                 // Mode + the four sensor bytes are cheap (5 round-trips); the tachometers ride on
                 // the full snapshot only where the model has them (RPM addresses are per model).
                 bool tach = Ec.HasTach(dev);

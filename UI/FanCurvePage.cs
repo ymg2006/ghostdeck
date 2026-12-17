@@ -129,6 +129,7 @@ public sealed class FanCurvePage : ThemedPage
 
         _live = new FanLiveFeed(this, () => _dev,
                                 () => _fc != null && D.Status().Known && !D.Simulating());
+        _live.TickWhen = () => OnScreen;   // a minimized window asks for nothing; a read after a write still goes out
         _live.Updated += OnLiveSample;
         _cross = new CrossCoolingPanel(d, () => _dev, () => _live.Sample) { Visible = false };
         Controls.Add(_cross);
@@ -301,13 +302,14 @@ public sealed class FanCurvePage : ThemedPage
         Invalidate();
     }
 
-    // A live sample landed (UI thread): the mode byte drives the switch, the rest repaints
-    // whichever view is showing. Cheap enough at 1.5 s - the page has no off-screen cache.
+    // Refresh after a state change or when the window returns from minimized.
     public override void LiveRefresh()
     {
         if (_cross.Visible) _cross.UpdateStatus();
+        if (OnScreen && _fc != null && _dev != null) _live.Poll();
     }
 
+    // A live sample landed (UI thread): the mode byte drives the switch.
     private void OnLiveSample()
     {
         _fanMode = _live.Sample.FanMode;

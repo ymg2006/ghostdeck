@@ -319,10 +319,34 @@ internal static class Perf
     // Admin only, no kernel driver. Cached for 5 s (Status + overlay poll every second).
     // UsedGb/VolGb are summed over the disk's mounted volumes (MSI Center shows the same
     // numbers); VolGb <= SizeGb because unpartitioned space carries no volume.
-    public readonly record struct DiskInfo(int Index, string Name, double SizeGb, int TempC, double UsedGb, double VolGb);
+    public readonly record struct DiskInfo(int Index, string Name, double SizeGb, int TempC, double UsedGb, double VolGb)
+    {
+        /// <summary>
+        /// What tells this drive from any other: Windows' own object id of the physical disk. ""
+        /// when Windows gave none; a reader that follows one drive over time then has only the
+        /// number, the name and the size to go by.
+        /// </summary>
+        public string Uid { get; init; } = "";
+    }
 
-    private static IReadOnlyList<DiskInfo> _disks = Array.Empty<DiskInfo>();
+    /// <summary>One reading of the drives: the list and when it was taken (UTC), handed out as one
+    /// object so a reader never pairs a list with the time of another reading. Ok = the storage
+    /// query answered (an empty list of a failed query is not "no drives").</summary>
+    public sealed record DiskReading(IReadOnlyList<DiskInfo> List, DateTime At, bool Ok);
+
+    private static volatile DiskReading _reading = new(Array.Empty<DiskInfo>(), DateTime.MinValue, false);
     private static DateTime _disksAt = DateTime.MinValue;
+
+    /// <summary>
+    /// Set by the tray poll: neither the window nor the overlay is on screen. The disk list (WMI
+    /// queries) is then refreshed every 20 s instead of 10; the SSD alert needs its temperature
+    /// to stay high for 30 s, so it still sees two readings in a row within a minute.
+    /// </summary>
+    public static bool NothingShown { get; set; }
+    private static int DisksEverySeconds => NothingShown ? 20 : 10;
+
+    /// <summary>The disk list with the time it was read (refreshes it when stale, like <see cref="Disks"/>).</summary>
+    public static DiskReading DisksReading() { Disks(); return _reading; }
 
     /// <summary>
     /// Everything here that queries Windows and waits: call from a worker so that the cached
@@ -344,9 +368,9 @@ internal static class Perf
     /// </summary>
     public static IReadOnlyList<DiskInfo> DisksCached()
     {
-        if ((DateTime.UtcNow - _disksAt).TotalSeconds >= 10 && Interlocked.Exchange(ref _disksBusy, 1) == 0)
+        if ((DateTime.UtcNow - _disksAt).TotalSeconds >= DisksEverySeconds && Interlocked.Exchange(ref _disksBusy, 1) == 0)
             Task.Run(() => { try { Disks(); } catch { } finally { _disksBusy = 0; } });
-        return _disks;
+        return _reading.List;
     }
 
     /// <summary>Battery time left for the window thread - same rule as <see cref="DisksCached"/>.</summary>
@@ -359,9 +383,10 @@ internal static class Perf
 
     public static IReadOnlyList<DiskInfo> Disks()
     {
-        if ((DateTime.UtcNow - _disksAt).TotalSeconds < 10) return _disks;
+        if ((DateTime.UtcNow - _disksAt).TotalSeconds < DisksEverySeconds) return _reading.List;
         _disksAt = DateTime.UtcNow;
         var list = new List<DiskInfo>();
+        bool ok = false;
         try
         {
             const string ns = @"root\microsoft\windows\storage";
@@ -380,31 +405,45 @@ internal static class Perf
             }
             catch { }
 
-            var usage = VolumeUsageByDiskIndex();
+            var rows = new List<(string Id, string Name, double Gb, string? ObjectId)>();
+            using (var pd = new System.Management.ManagementObjectSearcher(
+                ns, "SELECT ObjectId, DeviceId, FriendlyName, Size FROM MSFT_PhysicalDisk"))
+                foreach (var o in pd.Get())
+                {
+                    string rid = o["DeviceId"]?.ToString() ?? "";
+                    string rname = o["FriendlyName"]?.ToString() is { Length: > 0 } n ? n : "Disk " + rid;
+                    double rgb = o["Size"] != null ? Convert.ToUInt64(o["Size"]) / 1e9 : 0;
+                    rows.Add((rid, rname, rgb, o["ObjectId"]?.ToString()));
+                }
 
-            using var pd = new System.Management.ManagementObjectSearcher(
-                ns, "SELECT ObjectId, DeviceId, FriendlyName, Size FROM MSFT_PhysicalDisk");
-            foreach (var o in pd.Get())
+            // Used space is remembered for a minute, but only for the same set of disks: a disk
+            // number handed to another drive must not show the previous drive's numbers. The set
+            // is named by each drive's own object id (two drives of one model and size differ in
+            // it), in disk order so the order of the answer does not matter.
+            var usage = VolumeUsageByDiskIndex(string.Join("|", rows
+                .Select(r => r.Id + ":" + (r.ObjectId is { Length: > 0 } oid ? oid : r.Name + ":" + r.Gb.ToString("F0")))
+                .OrderBy(k => k, StringComparer.Ordinal)));
+
+            foreach (var (id, name, gb, objectId) in rows)
             {
-                string id = o["DeviceId"]?.ToString() ?? "";
-                string name = o["FriendlyName"]?.ToString() is { Length: > 0 } n ? n : "Disk " + id;
-                double gb = o["Size"] != null ? Convert.ToUInt64(o["Size"]) / 1e9 : 0;
-
                 int idx = int.TryParse(id, out int pi) ? pi : -1;
                 if (!temps.TryGetValue(id, out int t) || t <= 0)
-                    t = TempViaAssociation(ns, o["ObjectId"]?.ToString());
+                    t = TempViaAssociation(ns, objectId);
                 if (t <= 0 && idx >= 0)
                     t = TempViaIoctl(idx);       // WMI counter absent on many systems - ask the device itself
                 if (t <= 0 && idx >= 0)
                     t = TempViaNvmeSmart(idx);   // some drives skip the temperature property - read the NVMe SMART log
 
                 (double used, double vol) = idx >= 0 && usage.TryGetValue(idx, out var u) ? u : (0, 0);
-                list.Add(new DiskInfo(idx, name, gb, t is > 0 and < 120 ? t : -1, used, vol));
+                list.Add(new DiskInfo(idx, name, gb, t is > 0 and < 120 ? t : -1, used, vol) { Uid = objectId ?? "" });
             }
+            ok = true;
         }
         catch { }
-        _disks = list.OrderBy(d => d.Index).ToList();   // Windows disk order (Disk 0, Disk 1…)
-        return _disks;
+        // Windows disk order (Disk 0, Disk 1…); the list and its time replaced as one object
+        var reading = new DiskReading(list.OrderBy(d => d.Index).ToList(), DateTime.UtcNow, ok);
+        _reading = reading;
+        return reading.List;
     }
 
     // Last-resort temperature source: IOCTL_STORAGE_QUERY_PROPERTY with
@@ -485,8 +524,16 @@ internal static class Perf
 
     // Used/total volume space per physical-disk index (MSFT_PhysicalDisk.DeviceId == the
     // Win32_DiskDrive index): partition -> logical-disk associations in root\cimv2.
-    private static Dictionary<int, (double used, double vol)> VolumeUsageByDiskIndex()
+    // Used space moves slowly and costs one WMI query per partition (each of them a registry
+    // write on Windows 11 26H2, see Ec.Shared): asked once a minute, not with every disk refresh.
+    // One snapshot: the map, when it was read and for which set of disks. Replaced as a whole, so
+    // a reader on another thread sees the old one or the new one, never a mix.
+    private sealed record UsageSnapshot(Dictionary<int, (double used, double vol)> Map, DateTime At, string Disks);
+    private static volatile UsageSnapshot? _usage;
+
+    private static Dictionary<int, (double used, double vol)> VolumeUsageByDiskIndex(string disks)
     {
+        if (_usage is { } known && known.Disks == disks && (DateTime.UtcNow - known.At).TotalSeconds < 60) return known.Map;
         var map = new Dictionary<int, (double, double)>();
         try
         {
@@ -507,6 +554,7 @@ internal static class Perf
                     map[idx] = (cur.Item1 + Math.Max(0, size - free), cur.Item2 + size);
                 }
             }
+            _usage = new UsageSnapshot(map, DateTime.UtcNow, disks);   // also when it is empty: an answer, not a failure
         }
         catch { }
         return map;

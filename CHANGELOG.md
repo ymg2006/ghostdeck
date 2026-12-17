@@ -4,7 +4,145 @@ All notable changes to this project are documented here.
 Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+### Fixed
+- **A GS66 Stealth 10UH with a BIOS named `E16V3INV` is recognised on the backup path** ([#415](../../issues/415), thanks
+  @paehler) - the backup path read the board code only from BIOS versions ending in `MS` (`E16V3IMS.111`), so a unit whose
+  BIOS reads `E16V3INV.102` (EC `16V3ENV1`) showed as unsupported. Any three letters after the board code are accepted now,
+  and the board code leads such a unit to its model as before.
+
 ### Changed
+- **Crosshair A16 HX E8WGXK is a tested model** (`265LIMS1`, model database 20270114, [#426](../../issues/426), thanks
+  @kern068) - the owner's power test read every profile back as written (4 % drift); Silent did 95 % of Balanced's work
+  at 76 W instead of 85 W on slower fans, and Extreme added 8 % at 114 W.
+- **Delta 15 A5EFK** (`15CKEMS1`, model database 20270113, [#367](../../issues/367), thanks @tanjamado) - a third
+  owner's MSI Center capture with the scenarios switched matches the recipes for Balanced, Extreme and Super Battery, and
+  the backup path test passed on that laptop; the owner joins the model's credit.
+- **GS66 Stealth 10UE / 10UH is a tested model** (`16V3EMS1`, model database 20270112, [#354](../../issues/354), thanks
+  @bankarbengt) - its backup path test had passed with the fan-curve step, and the owner has now confirmed Silent
+  noticeably quieter than Balanced under a light load and switching stable with all four profiles. Fan Boost stays
+  unavailable on this model ([BACKUP-PATH.md](docs/BACKUP-PATH.md)).
+- **Titan 18 HX Dragon Edition, Titan 18 HX AI A2XWJG** (`1824EMS1`, model database 20270109,
+  [#417](../../issues/417), thanks @Kracin-mgdn) - the entry gains the name A2XWJG, which the laptop itself reports; the
+  owner's extended power test read every profile back as written with 0 % drift, Silent did Balanced's work on slower
+  fans and Extreme added 18 % at 90 W until the test's 99 °C guard stopped it. The owner joins the model's credit.
+- **Pulse A16 AI+ C3HWFKG** (`15PKIMS1`, model database 20270111, [#424](../../issues/424), thanks @AiM-lab-owl) - a
+  capture with all four scenarios switched matches the recipes; added to the owner's credit for this model.
+- **Katana 17 B12UCXK / B12VGK / B12VEK is tested** (`17L5EMS2`, model database 20270110, [#419](../../issues/419) /
+  [#420](../../issues/420) / [#421](../../issues/421), thanks @AiM-lab-owl) - a capture with all four scenarios switched
+  matches the recipes, and a clean power test shows Silent capping power (90 % of Balanced's work, 30 vs 37 W) and Extreme
+  adding 5 %. The fan speed readout is on for this model, as 16-bit pairs. The owner joins the model's credit.
+- **New model: Alpha 15 A3DDK** (`16U6EMS1`, model database 20270108, [#403](../../issues/403)) - a
+  board of the Dragon Center generation that is in neither the database nor msi-ec until now, added with that generation's
+  block layout and standard recipes so its backup path test can run; profile switching stays locked until it passes.
+- **GS66 Stealth 10UE / 10UH** (`16V3EMS1`, model database 20270107, [#415](../../issues/415), thanks @paehler) - a second
+  owner's block report with all four scenarios switched in Dragon Center matches the recipes, Super Battery included; the
+  owner joins the model's credit.
+- **GF63 Thin 9SC: the fan curve is on** (`16R3EMS1`, model database 20270106, [#368](../../issues/368), thanks
+  @kilimon) - a second owner's backup path test on 1.48.0 passed after a cold boot with no MSI software, and its curve step
+  showed the fan following the raised table (3106 to 3701 rpm while the processor cooled), so the fan-curve editor is now
+  available on this model ([BACKUP-PATH.md](docs/BACKUP-PATH.md)). The owner joins the model's credit.
+
+## [1.48.0] - 2026-12-05
+### Added
+- **Status → Disks: how much is written to each drive, and by what.** A sixth view on the Status page has a card per physical drive: the rate now, the last hour as a line, the figures for the last hour, today and since the drive was new, seven days as bars you can move back week by week, the drive's own wear figure and what is left of its rated endurance. A day's figure is coloured by how much it is (up to 30 GB, 30 to 100 GB, above). These totals come from the drive's own counter, are always on and cost next to nothing. With the switch *Track files and programs* (off by default) the view also lists the ten programs that wrote most and, drive by drive, the folders and files the bytes went to, for the last hour, today, 7 days, 30 days, a year or all time. The Windows registry has a row of its own: its files are written by Windows for whoever changes the registry, so the row names the programs that change it, each with its share and the key it changes most (from short samples, and the row's card says so). Thirty days are kept in detail, older days by folder with no time limit; a card shows what the history takes on the disk, deletes it month by month and exports a range as CSV. Nothing is sent anywhere. See [TECHNICAL.md](docs/TECHNICAL.md) §91 and the [FAQ](docs/FAQ.md).
+- **Disk write alert.** Settings → Automation has a new card, off by default: GhostDeck tells you when one program writes more than a limit to one disk in the last hour (5 GB by default) or since midnight (20 GB). The message names the program, the disk and the file written to most; it comes as the on-screen message, as a card with *Show details* and *Don't alert for this program*, and always as a line in the change history. When the program is not known, the folder written to is named instead. A program or a folder you do not want to hear about goes on a list of exceptions, from the card, from the row menus on Status → Disks or in the settings, where *+ Add* offers the programs seen writing. The alert needs file tracking; it stops nothing and sends nothing.
+- **Three Dashboard widgets for disk writes.** *Disk writes* (what was written to a disk since midnight, in the colour of the day's level), *Disk writes, hours* (a bar per clock hour for the last 6 to 48 hours) and *Writes the most* (the programs that wrote most in the last hour, today or seven days). The first two work without file tracking; a click on any of them opens Status → Disks.
+
+### Changed
+- **The dark theme reaches the title bar and the scroll bars.** The title bar of the main window, the report window, the EC view and the test dialog is dark in the dark theme, and scrolling pages have Windows' dark scroll bars. The light theme keeps the system's look.
+- **GhostDeck asks the hardware less often.** The tray, the overlay, the Status page and the live fan view each read the same sensor bytes on their own; they now share one reading (at most 2.5 s old, the curve tables on Status 15 s), and the pages of a minimized window stop their periodic reads. On Windows 11 every such read also made Windows change a value in the registry, so this is fewer writes to the system drive as well: measured on the author's laptop, GhostDeck's own reads were behind almost all changes to the `SOFTWARE` hive. Writes, read-modify-write steps and the tests still read the hardware every time.
+- **Right-click menus have taller lines.** The tray menu and the other menus in GhostDeck's colours use a 10 pt font with more room above and below every line, and their marks sit in the middle of the line.
+- **Stealth A16 AI+ A3XWHG / A3XWIG** (`15FLIMS1`, model database 20270101, [#399](../../issues/399), thanks
+  @Fleishmann83) - a second owner's power test on firmware .107 read every profile back as written with 0 % drift; the
+  entry gains the name A3XWIG, which that owner gives for the machine, and the owner joins the model's credit.
+- **Vector GP77 13VG is a tested model** (`17K7EMS1`, model database 20261226, [#380](../../issues/380),
+  [#381](../../issues/381), [#382](../../issues/382), thanks @stimul14): two clean power tests read every profile back
+  as written (2 % and 1 % drift); Silent did Balanced's work on fans at about 2700 rpm against 3800-4300, and Extreme
+  matched Balanced under the combined CPU and graphics load. The owner's two-table test shows that the CPU fan follows
+  the higher of the two curve tables and the GPU fan its own table only.
+- **Bravo 15 C7V / Katana A15 AI B8VG** (`158NIMS1`, model database 20261222, [#375](../../issues/375), thanks
+  @SixPathsofPain) - a clean power test on firmware 1.10F, the first report from that firmware: every profile read back
+  as written and the run ended 0 % slower than it started; the owner joins the model's credit.
+- **GS66 Stealth** (`16V1EMS1`, model database 20261223, [#377](../../issues/377), thanks @AFencehopp3r) - a third owner's
+  Dragon Center capture matches the recipes in all four scenarios, Silent included; added to the model's credit.
+- **Stealth 16 AI+ B3WI / B3WH** (`2631EMS1`, model database 20261224, [#376](../../issues/376), thanks @AiM-lab-owl) -
+  a clean extended power test under a CPU and graphics load: Silent 108 % of Balanced's work, Extreme 100 %, Apex 115 %;
+  the run joins the owner's issues in the model's credit.
+- **GE66 Raider / GP66 Leopard** (`1543EMS1`, model database 20261225, [#385](../../issues/385), thanks @NicoDemo-3) -
+  a third owner's capture on MSI Center 2.0.76, real Silent included, matches the recipes in all four scenarios, with
+  all three hardware checks confirmed; added to the model's credit.
+- **Cyborg 15 C13WEO / C2WF** (`15T1EMS1`, model database 20261227, [#387](../../issues/387), [#388](../../issues/388),
+  thanks @Achillesfeel) - the app's own profiles read back as written, and the owner's measurement under one CPU load
+  puts them apart: Silent 18.2 W, Balanced 32.9 W, Extreme 71.4 W. His two-table test shows the one fan following the
+  higher of the two curve tables, the second single-fan board where that is measured
+  ([TWO-FAN-TABLES.md](docs/TWO-FAN-TABLES.md)).
+- **Vector GP77 13VG** (`17K7EMS1`, model database 20261228, [#390](../../issues/390), thanks @fabrika41rus) - the first
+  capture from this laptop with the scenarios switched (MSI Center 2.0.48, real Silent included) matches the recipes in
+  all four scenarios, which until now came from its sibling models; added to the model's credit.
+- **Vector GP77 13VG** (`17K7EMS1`, model database 20261230, [#392](../../issues/392), [#394](../../issues/394), thanks
+  @fabrika41rus) - the same owner's power test on firmware .102 is clean (every profile read back as written, 3 % drift)
+  and shows Silent at 95 % of Balanced's work on fans at about 2700 rpm; the fan-curve report finds the test curve at the
+  shipped addresses on this firmware too.
+- **Pulse A16 AI+ C3HWFKG** (`15PKIMS1`, model database 20261229, [#393](../../issues/393), [#395](../../issues/395), thanks
+  @AiM-lab-owl) - a second owner confirms the fan curve and runs a clean extended power test: Silent 86 % of Balanced's
+  work at 31 W instead of 48 W, Extreme 127 % at 87 W, in line with the first owner's run; added to the model's credit.
+- **Alpha 17 C7VF / C7VG** (`17KKIMS1`, model database 20261231, [#402](../../issues/402), thanks @yuan7s) - a second
+  owner's capture on MSI Center 2.0.48, real Silent included, matches the recipes in all four scenarios; added to the
+  model's credit.
+- **New model: Crosshair A16 HX E8WGXK** (`265LIMS1`, model database 20270102, [#404](../../issues/404),
+  [#405](../../issues/405), thanks @kern068): the owner's capture on MSI Center 2.0.48, real Silent included, matches the
+  standard recipes in all four scenarios, and the fan curve is verified on both fans. Experimental until a power test.
+- **Raider 16 Max HX B2WJ / B2WI** (`2651EMS1`, model database 20270103, [#406](../../issues/406), thanks @eksprestren) -
+  a second owner's capture on MSI Center 2.0.48, real Silent included, matches the recipes, with all three hardware
+  checks confirmed; the B2WI name joins the entry (same B2WX series) and the owner joins the model's credit.
+- **GF63 Thin 11UC / 11SC: fan curve verified** (`16R6EMS1`, model database 20270104, [#407](../../issues/407), thanks
+  @boudywho) - the curve report on firmware .106 finds the test curve byte for byte at the shipped addresses; the owner
+  joins the model's credit.
+- **GS65 Stealth Thin 8RE / 8RF on the backup WMI path** (`16Q2EMS1`, model database 20270104,
+  [#408](../../issues/408), thanks @tinguspingus8) - the owner's block report shows the Dragon Center-era layout, so the
+  entry gains it. All four scenarios of that capture held the same values (fan mode `0x8C`), so the recipes stay
+  msi-ec's and profile switching stays locked; the next step is a report with Dragon Center switching the modes.
+- **Katana 17 HX B14WGK / B14WFK is a tested model** (`17L7EMS1`, model database 20270105, [#409](../../issues/409),
+  [#410](../../issues/410), thanks @AiM-lab-owl) - a third owner on firmware .106 confirms all three hardware checks
+  (Silent quieter or lower power than Balanced, Extreme full power, stable switching); the recipes rest on the two
+  earlier captures, and the owner's curve report confirms the curve addresses a third time. The owner joins the model's
+  credit.
+
+### Fixed
+- **Fan Boost off hands the fans back also when the first write fails.** Switching Fan Boost off writes the fan mode back so the fans come down. When that write did not go through, the switch-off was reported as done and the fans could stay at full speed. The mode now stays owed and is tried again by the timer and by the "once cooled" rule, up to six times, and a manual switch-off says what is missing; a fan mode set on purpose in between (a profile, a curve, the stock fans) settles it. A switch-off that finds Fan Boost off already writes nothing.
+- **The SSD temperature alert follows one drive.** The time a drive has spent above the limit belongs to that drive: another drive of the same model that takes its number does not inherit it, and changing the limit starts the count again.
+- **The backup path test starts after a cold boot without Dragon Center** ([#368](../../issues/368), thanks @kilimon) -
+  before its first write the test reads the shift mode and accepted only a value a Dragon Center or MSI Center scenario
+  leaves (`0xC?`). On a laptop where no MSI software has run since boot the firmware holds its boot value `0x80` there,
+  so the test refused to start, with nothing written (GF63 Thin 9SC without Dragon Center). It now accepts `0x80` as a
+  starting point too and, like any value it finds, writes it back at the end.
+- **A long power-test report fits GitHub's form** ([#376](../../issues/376), thanks @AiM-lab-owl) - the extended run on a
+  laptop with a fourth performance mode (Apex) wrote a report of about 75,000 characters, more than the 65,536 GitHub
+  accepts in an issue, so it could not be pasted. The saved file still holds the whole report; the copy on the clipboard
+  now leaves out the per-second samples of the warm-up and of the repeated Balanced phases when the report would not fit
+  (their figures stay in the tables), says which ones and names the file. The page shows a note when that happens, and
+  the form's report field explains it. Shorter reports are copied unchanged. See
+  [TECHNICAL.md](docs/TECHNICAL.md) §60.13.
+
+## [1.47.0] - 2026-11-24
+### Added
+- **An update that needs a newer .NET asks first.** When a GhostDeck release needs a newer version of Microsoft's .NET Desktop Runtime than the one on your computer, the update no longer goes ahead on its own. A card offers to install .NET together with the update, to open Microsoft's download page, or to cancel and keep the current version. This is the only case in which GhostDeck installs anything, and it only happens after that click. See the FAQ "Does GhostDeck install anything on my computer?".
+- **Fan Boost turns itself off once the laptop has cooled.** Settings → Power has a second rule next to the timer: *Turn Fan Boost off once cooled*, below 55 to 80 °C. Fan Boost then stays on until the hotter of the processor and the graphics card has held below that temperature for about ten seconds (and for at least half a minute in any case), and hands the fans back to the profile. The timer keeps working beside it and is the upper limit when both are set; the on-screen message and the change history say which of the two ended it. The "?" next to the setting explains that both the processor and the graphics card are watched, so Fan Boost does not stop while the graphics card is still hot.
+- **The temperature alert card has buttons.** The card that reports a high temperature now offers *Turn on Fan Boost* and *Switch to Silent*, each only where it applies (no Fan Boost button while it is already on or on the backup WMI path, no Silent button in Silent). The cross in the corner closes the card without doing either.
+- **Automation pause.** Settings → Automation has a new card: the scene schedule and the battery rules do nothing for 2 hours, until tomorrow morning, for 3 to 30 days or for a number of days of your own, and come back on their own; *Resume now* ends it early. When the pause ends, the schedule window that is running at that moment is applied, as at startup. Alerts, travel mode, Fan Boost and the profile switch on AC / battery are not paused; an amber note on the card lists what is paused, what keeps working and what happens when the pause ends.
+- **Scenes to a file and back.** The Scenarios tab has *Import…* and *Export…* next to *Add scene*, and a scene card's right-click menu has *Export…* for that one scene. The file is plain JSON. Imported scenes are added next to yours, never over them: each gets a free name, hotkeys are not carried over, and what the file names but this computer does not have (a fan-curve preset or a crosshair preset by that name, the display a refresh rate was picked for) is left out of the scene.
+- **History charts as a picture.** Status → History has a *PNG* button next to *Export…*: it saves the charts as you see them (theme and time range included) under one line with the app version, model, firmware, time and range, ready for a report or a forum post.
+
+### Changed
+- **Right-click menus follow the theme.** The tray icon's menu and the scene card's menu were drawn in the light Windows style whatever the theme; they are now drawn in GhostDeck's colours in both themes, submenus included. The on / off dots and the profile colour chips in the tray menu are drawn at the menu's size, so they no longer stay small at high display scaling. Thanks @ymg2006 for the idea ([#371](../../pull/371)).
+- **GS66 Stealth is a tested model** (`16V1EMS1`, model database 20261221, [#291](../../issues/291), thanks
+  @MyatThuyaAung and @SFIsaksen): its path test passed on the backup WMI path, and the owner confirmed Silent quieter than
+  Balanced under a light load and switching stable over days. The fan-curve editor stays off for this model
+  ([BACKUP-PATH.md](docs/BACKUP-PATH.md)).
+- **New model: Vector GP77 13VG** (`17K7EMS1`, model database 20261220, [#372](../../issues/372),
+  [#373](../../issues/373), thanks @stimul14): a new board of the GE76 / GP76 line, added with that line's standard
+  recipes, since the owner's capture was taken without switching scenarios; the fan curve is verified on both fans.
+  Experimental until an owner check or a power test.
 - **Raider A16 HX B8WH is a tested model** (`265KIMS1`, model database 20261219, [#360](../../issues/360), thanks
   @warenbe): the owner's power test is clean (0 % drift, every profile read back as written), Silent caps the board
   (84 W vs 105 W and half the fan speed of Balanced), Extreme adds 7 % at 136 W.
@@ -32,6 +170,8 @@ Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
   [#352](../../issues/352), thanks @stilnovina30): fan 1 follows table 1 alone, fan 2 follows table 2 with table 1
   adding to it, a table 2 of all zeros sends fan 2 to full speed; 100 % is about 3930 / 3800 rpm and nothing above
   100 % adds speed ([BACKUP-PATH.md](docs/BACKUP-PATH.md)).
+- **Crosshair A16 HX (D7W/D8W) confirmed by a fourth owner** (`15PLIMS1`, model database 20261212, [#351](../../issues/351),
+  thanks @PaulRohan63): the capture matches the entry byte for byte on MSI Center 2.0.52.
 
 ### Fixed
 - **Backup WMI path: the fan-curve report explains itself instead of failing** ([#354](../../issues/354), thanks
@@ -59,9 +199,6 @@ Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
 - **Two-table test: the "0 % in table N" finding said "lowered" whatever the direction.** On the Delta 15 a table 2
   of all zeros raised fan 2 from 2175 to 3834 rpm and the report still said "lowered"; the sentence now says "changed"
   ([#352](../../issues/352)).
-
-- **Crosshair A16 HX (D7W/D8W) confirmed by a fourth owner** (`15PLIMS1`, model database 20261212, [#351](../../issues/351),
-  thanks @PaulRohan63): the capture matches the entry byte for byte on MSI Center 2.0.52.
 
 ## [1.46.0] - 2026-11-13
 ### Added

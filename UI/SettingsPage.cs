@@ -136,7 +136,8 @@ public sealed partial class SettingsPage : ThemedPage
         // the sub-tab you left. FocusScenVisibility runs AFTER OnEnter, so the gear deep link
         // from the Scenarios tab still wins - do not reorder those two.
         if (D.Settings.SettingsAlwaysStart && _cur != SubHome) SelectSub(SubHome, save: false);
-        SyncTravelRow(); SyncExternal(); _syncPowerCard?.Invoke(); _overlayPanel?.SyncFromSettings(); SyncCrosshairCards(); RefreshTiles(); Layout2(); Invalidate();
+        // the list of the disk write alert's exceptions can have changed while another tab was shown (a row's menu on Status → Disks, the alert's card)
+        SyncTravelRow(); SyncPauseCard(); SyncExternal(); _syncPowerCard?.Invoke(); _overlayPanel?.SyncFromSettings(); SyncCrosshairCards(); SyncDiskAlert(); RefreshTiles(); Layout2(); Invalidate();
     }
 
     // Thin themed rule between unrelated option groups inside one card (the Notifications
@@ -161,6 +162,16 @@ public sealed partial class SettingsPage : ThemedPage
 
     // Travel mode and the charge limit can change outside this page (CLI, a scene, the expiry
     // itself) and the Power-card rows are a build-time snapshot - rebuild that card when it went stale.
+    // (roadmap #75) the pause card follows a pause that ended on its own while the page was open
+    private CardSection? _pauseCard;
+    private Func<CardSection>? _buildPause;
+    private bool _builtPaused;
+    private void SyncPauseCard()
+    {
+        if (_builtPaused == (D.Settings.AutomationPausedUntil > DateTime.Now)) return;
+        if (_pauseCard != null && _buildPause != null) _pauseCard = RebuildCard(_pauseCard, _buildPause);
+    }
+
     private void SyncTravelRow()
     {
         if (_builtTravelOn == (D.Settings.TravelUntil != DateTime.MinValue) &&
@@ -244,7 +255,124 @@ public sealed partial class SettingsPage : ThemedPage
     }
     // Sync overlay toggles from settings (they can change via the Scenarios brick / tray / hotkey);
     // no re-layout here, which would reset the scroll position mid-edit.
-    public override void LiveRefresh() { SyncTravelRow(); SyncExternal(); _overlayPanel?.SyncFromSettings(); SyncCrosshairCards(); RefreshTiles(); }
+    public override void LiveRefresh() { SyncTravelRow(); SyncExternal(); _overlayPanel?.SyncFromSettings(); SyncCrosshairCards(); SyncDiskAlert(); RefreshTiles(); }
+
+    // ---- Disk write alert (Settings → Automation) ----
+    // The card of the alert that Status → Disks feeds: a note of what it does, its switch, the
+    // two limits, the two channels, and the list of programs and folders it leaves alone. The
+    // list can change from outside this page (the alert's card, a row's menu on Status → Disks),
+    // so the chips and the "needs tracking" line follow the settings on every refresh.
+    private ChipList? _daChips;
+    private Label? _daNeedTrack;
+    private CardSection? _daCard;              // flash target for "Disk write alert: settings" on Status → Disks
+
+    /// <summary>A row menu on Status → Disks: open Automation, bring the alert's card into view and flash it.</summary>
+    public void FocusDiskAlert()
+    {
+        SelectSub(SubNotif, save: true);
+        if (_daCard is not { IsDisposed: false } card) return;
+        ScrollControlIntoView(card);
+        card.Flash(FlashPink, 30);
+    }
+
+    // "+ Add" on the list of exceptions. Nobody should have to guess what to type: the programs seen
+    // writing in the last thirty days are offered by name, largest first; the last line asks for a
+    // name or a folder path by hand (a program that has not written yet, a folder).
+    private void AddDiskAlertSkip(ChipList chips)
+    {
+        void Add(string? name)
+        {
+            name = name?.Trim().Trim('"');
+            if (string.IsNullOrEmpty(name) || D.Settings.DiskAlertSkip.Contains(name, StringComparer.OrdinalIgnoreCase)) return;
+            D.Settings.DiskAlertSkip.Add(name);
+            DiskAlertSaved();
+            chips.SetItems(D.Settings.DiskAlertSkip);
+            Layout2();
+        }
+        void Ask() => Add(InputDialog.Ask(FindForm(), Lang.T("da_skip"), Lang.T("da_add_label"), "", t => t.Length == 0 ? "" : null, "//DISK-WRITE"));
+
+        var seen = DiskWrites.Programs(DiskWrites.RangeMonth, 40).Programs
+            .Select(p => p.Program)
+            .Where(p => p != "System" && !DiskWrites.AlertSkipped(D.Settings.DiskAlertSkip, p, folder: false))
+            .Take(15).ToList();
+        if (seen.Count == 0) { Ask(); return; }
+        var menu = new ContextMenuStrip();
+        var head = new ToolStripLabel(Lang.T("da_add_seen")) { Font = Dpi.Font("Segoe UI", 9) };
+        ThemedMenu.Tone(head, MenuTone.Muted);
+        menu.Items.Add(head);
+        foreach (string p in seen)
+        {
+            var it = new ToolStripMenuItem(p);
+            it.Click += (_, _) => Add(p);
+            menu.Items.Add(it);
+        }
+        menu.Items.Add(new ToolStripSeparator());
+        var other = new ToolStripMenuItem(Lang.T("da_add_type"));
+        other.Click += (_, _) => Ask();
+        menu.Items.Add(other);
+        ThemedMenu.ShowNear(menu, chips, chips.AddBounds, rightEdge: false);   // closes and disposes the menu too
+    }
+
+    // the alert's switch, a limit or the list changed: saved and handed to the engine, without the heavy "settings changed" pass (hotkeys, tray menu)
+    private void DiskAlertSaved()
+    {
+        D.SaveSettings();
+        if (D.DiskAlertChanged is { } changed) changed(); else D.SettingsChanged();
+    }
+    private static readonly int[] DaHourGb = { 0, 1, 2, 5, 10, 20, 50, 100 };
+    private static readonly int[] DaDayGb = { 0, 10, 20, 50, 100, 200, 500 };
+
+    private CardSection BuildDiskAlert()
+    {
+        var da = new CardSection(Lang.T("da_enable"), "");   // MDL2 HardDrive, the glyph of Status → Disks
+        da.AddRow(null, new NoteBox(Lang.T("da_box_title"),
+            new[] { Lang.T("da_box_counts"), Lang.T("da_box_warns"), Lang.T("da_box_only") }) { Name = "wp-wide" });
+        // programs are known only while files are tracked: say so where the alert is switched on
+        _daNeedTrack = new Label { AutoSize = true, Font = Dpi.Font("Segoe UI", 9f), Tag = "warn", Text = "⚠  " + string.Format(Lang.T("da_need_track"), Lang.T("menu_status"), Lang.T("st_sub_disks"), Lang.T("dw_track")), Visible = !D.Settings.DiskTrackFiles };
+        da.AddRow(null, _daNeedTrack);
+        da.AddRow(Lang.T("da_enable"), Toggle(D.Settings.DiskAlertEnabled, v => { D.Settings.DiskAlertEnabled = v; DiskAlertSaved(); RefreshTiles(); }));
+        string Gb(int v) => v == 0 ? Lang.T("gen_off") : v + " GB";
+        int Nearest(int[] vals, int v) => Array.IndexOf(vals, vals.OrderBy(x => Math.Abs(x - v)).First());
+        var hour = Combo(DaHourGb.Select(Gb).ToArray(), Nearest(DaHourGb, D.Settings.DiskAlertHourGb));
+        hour.SelectedIndexChanged += (_, _) => { D.Settings.DiskAlertHourGb = DaHourGb[Math.Max(0, hour.SelectedIndex)]; DiskAlertSaved(); };
+        da.AddRow(Lang.T("da_hour"), hour);
+        var day = Combo(DaDayGb.Select(Gb).ToArray(), Nearest(DaDayGb, D.Settings.DiskAlertDayGb));
+        day.SelectedIndexChanged += (_, _) => { D.Settings.DiskAlertDayGb = DaDayGb[Math.Max(0, day.SelectedIndex)]; DiskAlertSaved(); };
+        da.AddRow(Lang.T("da_day"), day);
+        da.AddRow(Lang.T("alert_osd"), Toggle(D.Settings.DiskAlertOsd, v => { D.Settings.DiskAlertOsd = v; D.SaveSettings(); }));
+        da.AddRow(Lang.T("alert_card"), Toggle(D.Settings.DiskAlertCard, v => { D.Settings.DiskAlertCard = v; D.SaveSettings(); }));
+        da.AddRow(null, new SepLine());
+        da.AddRow(null, new Label { AutoSize = true, Font = Dpi.Font("Segoe UI", 10.5f), Text = Lang.T("da_skip") });
+        var chips = new ChipList("+ " + Lang.T("da_add"), D.Settings.DiskAlertSkip) { Name = "wp-wide", AccessibleName = Lang.T("da_skip") };
+        chips.RemoveClicked += entry =>
+        {
+            D.Settings.DiskAlertSkip.RemoveAll(s => s.Equals(entry, StringComparison.OrdinalIgnoreCase));
+            DiskAlertSaved();
+            chips.SetItems(D.Settings.DiskAlertSkip);
+            Layout2();
+        };
+        chips.AddClicked += () => AddDiskAlertSkip(chips);
+        da.AddRow(null, chips);
+        _daChips = chips;
+        return da;
+    }
+
+    private void SyncDiskAlert()
+    {
+        bool moved = false;
+        if (_daChips is { IsDisposed: false } chips && !chips.Items.SequenceEqual(D.Settings.DiskAlertSkip))
+        {
+            int before = chips.Height;
+            chips.SetItems(D.Settings.DiskAlertSkip);
+            moved |= chips.Height != before;
+        }
+        if (_daNeedTrack is { IsDisposed: false } note && note.Visible == D.Settings.DiskTrackFiles)
+        {
+            note.Visible = !D.Settings.DiskTrackFiles;
+            moved = true;
+        }
+        if (moved) Layout2();
+    }
 
     // The Start page is a dashboard: every tile carries a live third line with the group's
     // current values, so all of it must be re-read whenever the page shows or state changes.
@@ -282,9 +410,10 @@ public sealed partial class SettingsPage : ThemedPage
         if (rules > 0) auto.Add(string.Format(Lang.T("st2_sched"), rules));
         if (s.TempAlertEnabled) auto.Add($"{s.TempAlertDegrees} °C / {s.TempAlertSeconds} s");
         if (s.SsdAlertEnabled) auto.Add($"SSD {s.SsdAlertDegrees} °C");
+        if (s.DiskAlertEnabled) auto.Add(Lang.T("da_enable"));
         if (auto.Count == 0) auto.Add(Lang.T("gen_off"));
         auto.Add($"OSD {s.OsdSeconds} s");
-        _tiles[2].SetState(string.Join(" · ", auto), rules > 0 || s.TempAlertEnabled || s.SsdAlertEnabled);
+        _tiles[2].SetState(string.Join(" · ", auto), rules > 0 || s.TempAlertEnabled || s.SsdAlertEnabled || s.DiskAlertEnabled);
 
         int mc = Enum.GetValues<OverlayMetric>().Count(m => s.HasMetric(m));
         _tiles[3].SetState("Overlay " + Lang.T(s.OverlayEnabled ? "st_on" : "st_off") + " · " + string.Format(Lang.T("st2_metrics"), mc),
@@ -705,6 +834,20 @@ public sealed partial class SettingsPage : ThemedPage
                 if (fb.SelectedIndex < fbVals.Length) { D.Settings.FanBoostSeconds = fbVals[fb.SelectedIndex]; D.SaveSettings(); }
             };
             power.AddRow(Lang.T("set_fb_timer"), fb);
+
+            // (roadmap #37) ...or once the laptop has cooled: the hotter of CPU and GPU below the
+            // picked temperature. Works beside the timer, which stays the upper limit.
+            int[] coolVals = { 0, 55, 60, 65, 70, 75, 80 };
+            var cool = Combo(coolVals.Select(v => v == 0 ? Lang.T("fb_never") : string.Format(Lang.T("fb_cool_below"), v)).ToArray(),
+                Math.Max(0, Array.IndexOf(coolVals, D.Settings.FanBoostUntilTemp)));
+            cool.SelectedIndexChanged += (_, _) =>
+            {
+                if (cool.SelectedIndex < 0 || cool.SelectedIndex >= coolVals.Length) return;
+                D.Settings.FanBoostUntilTemp = coolVals[cool.SelectedIndex];
+                D.SaveSettings();
+            };
+            // the "?" after the label says what "cooled" means: both chips are watched, not the CPU alone
+            power.AddRow(Lang.T("set_fb_cool"), cool, new HelpDot { TextProvider = () => Lang.T("fb_cool_help") });
             return power;
         }
         _buildPower = BuildPower;
@@ -724,6 +867,72 @@ public sealed partial class SettingsPage : ThemedPage
         PowerPlan.EnsureEffectiveWatch();
         wpBody.Sync();
         _gLeft[SubPower].Add(wp);
+
+        // (roadmap #75) Automation pause: the scene schedule and the battery rules do nothing until
+        // the chosen moment, then come back on their own. Same one-shot shape as travel mode: a
+        // length to pick and a button, or - while it runs - the end time and "Resume now".
+        CardSection BuildPause()
+        {
+            var ap = new CardSection(Lang.T("ap_grp"), "");   // MDL2 Pause
+            // the amber note says what the pause does: what stops, what keeps working, what happens at its end
+            ap.AddRow(null, new NoteBox(Lang.T("ap_box_title"),
+                new[] { Lang.T("ap_box_paused"), Lang.T("ap_box_keeps"), Lang.T("ap_box_after") }) { Name = "wp-wide" });
+            var until = D.Settings.AutomationPausedUntil;
+            bool paused = until > DateTime.Now;
+            _builtPaused = paused;
+            var btn = new Button { Text = Lang.T(paused ? "ap_resume" : "ap_start"), AutoSize = true, Padding = new Padding(10, 2, 10, 2) };
+            Ui.StyleGhost(btn);
+            if (!paused)
+            {
+                // tomorrow morning = 8:00 on the next day; "Custom…" asks for a number of days
+                var tomorrow = DateTime.Today.AddDays(1).AddHours(8);
+                var opts = new List<(string Text, Func<DateTime> Until)>
+                {
+                    (string.Format(Lang.T("ap_hours"), 2), () => DateTime.Now.AddHours(2)),
+                    (string.Format(Lang.T("ap_tomorrow"), tomorrow.ToShortTimeString()), () => DateTime.Today.AddDays(1).AddHours(8)),
+                };
+                foreach (int d in new[] { 3, 7, 14, 30 })
+                {
+                    int days = d;
+                    opts.Add((string.Format(Lang.T("travel_days_fmt"), days), () => DateTime.Now.AddDays(days)));
+                }
+                var sel = Combo(opts.Select(o => o.Text).Append(Lang.T("fb_custom")).ToArray(), 1);
+                btn.Click += (_, _) =>
+                {
+                    DateTime to;
+                    if (sel.SelectedIndex >= opts.Count)   // Custom…
+                    {
+                        string? txt = InputDialog.Ask(FindForm(), Lang.T("ap_grp"), Lang.T("ap_custom_ask"), "7",
+                            validate: t => int.TryParse(t, out int n) && n is >= 1 and <= 365 ? null : "", tag: "//AUTOMATION");
+                        if (!int.TryParse(txt, out int daysIn) || daysIn is < 1 or > 365) return;
+                        to = DateTime.Now.AddDays(daysIn);
+                    }
+                    else to = opts[Math.Max(0, sel.SelectedIndex)].Until();
+                    D.PauseAutomation?.Invoke(to);
+                    if (_pauseCard != null) _pauseCard = RebuildCard(_pauseCard, BuildPause);
+                };
+                ap.AddRow(Lang.T("ap_for"), sel);
+                ap.AddRow("", btn);
+            }
+            else
+            {
+                ap.AddRow(null, new Label
+                {
+                    Text = string.Format(Lang.T("ap_note"), until.ToShortDateString() + " " + until.ToShortTimeString()),
+                    AutoSize = true, MaximumSize = new Size((int)Math.Ceiling(520 * Dpi.Of(this) / 96f), 0),   // wraps only when the line is really long, at any scale
+                    Font = Dpi.Font("Segoe UI", 9.5f, FontStyle.Bold),
+                });
+                btn.Click += (_, _) =>
+                {
+                    D.PauseAutomation?.Invoke(DateTime.MinValue);
+                    if (_pauseCard != null) _pauseCard = RebuildCard(_pauseCard, BuildPause);
+                };
+                ap.AddRow("", btn);
+            }
+            return ap;
+        }
+        _buildPause = BuildPause;
+        _gRight[SubNotif].Add(_pauseCard = BuildPause());
 
         // Scene schedule: different settings for work hours, nights and weekends. Rules are
         // edited in a small dialog; the card alone is rebuilt after a change.
@@ -1084,6 +1293,7 @@ public sealed partial class SettingsPage : ThemedPage
         };
         alerts.AddRow("", alertsReset);
         _gLeft[SubNotif].Add(alerts);
+        _gLeft[SubNotif].Add(_daCard = BuildDiskAlert());
         // (the game-session report options live in the Gaming-overlay panel, next to the feature)
 
         var upd = new CardSection(Lang.T("set_grp_updates"), "");

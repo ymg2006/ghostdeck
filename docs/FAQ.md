@@ -64,7 +64,7 @@ GhostDeck recognises a laptop by the EC firmware string, not by the name on the 
 
 On some older MSI laptops - the Dragon Center generation, roughly 2018-2021: Delta 15, GF65 Thin, GS75 and their relatives - the firmware does not implement the interface GhostDeck normally uses for profiles. Every call is refused, whatever MSI software is installed, so the clean-install fix above does not apply. The same firmware still serves MSI's **data blocks**, and GhostDeck can work through them: the **backup WMI path**. What you see depends on whether your model's block layout is on record.
 
-**Model on record** (today the GF65 Thin 10UE, the Delta 15 A5EFK, the GS66 Stealth and the GE66 Raider 10SF, from the version after 1.43.0 the GF65 Thin 10SD / 10SDR / 10SE, from model database 20261206 the GF63 Thin 9SC, from model database 20261207 the GF63 Thin 10U / 10SC / 10UC, from model database 20261214 the GS66 Stealth 10UE / 10UH, and from model database 20261218 the GL65 / GP65 Leopard 10S and GL65 Leopard 9SD): Status names the model and says the laptop works over the backup path. Profile switching starts locked. A **path test**, offered at start and in the tray menu, checks in about a minute and a half that switching works on your machine: it reads the current state, changes one setting and puts it back, goes through the four profiles with short processor loads, and restores what it found. An optional step checks the fan curve. When the test passes, switching is unlocked on that machine; the result is a text file on the desktop, and attaching it to your issue helps the next owner of the same model. Fan Boost, the charge limit and the webcam switch are not available on this path; the keyboard backlight works where the model's entry records it (today the GF65 Thin 10UE). Passed so far on a GF65 Thin 10UE ([issue #230](../../../issues/230)), which is a tested model since 18 October 2026, on a GS66 Stealth ([issue #291](../../../issues/291), 27 October 2026), on a Delta 15 A5EFK ([issue #48](../../../issues/48), 31 October 2026) and on a GE66 Raider 10SF ([issue #303](../../../issues/303), 1 November 2026), both with the fan-curve step passed too, on a GF63 Thin 9SC ([issue #344](../../../issues/344), 11 November 2026; a tested model since 12 November 2026), and on a GS66 Stealth 10UH ([issue #354](../../../issues/354), 15 November 2026, with the fan-curve step passed too). The fan-curve editor is on where the curve step passed: the GF65 Thin 10UE, the GE66 Raider 10SF, the Delta 15 A5EFK and the GS66 Stealth 10UE / 10UH.
+**Model on record** (today the GF65 Thin 10UE, the Delta 15 A5EFK, the GS66 Stealth and the GE66 Raider 10SF, from the version after 1.43.0 the GF65 Thin 10SD / 10SDR / 10SE, from model database 20261206 the GF63 Thin 9SC, from model database 20261207 the GF63 Thin 10U / 10SC / 10UC, from model database 20261214 the GS66 Stealth 10UE / 10UH, from model database 20261218 the GL65 / GP65 Leopard 10S and GL65 Leopard 9SD, and from model database 20270108 the Alpha 15 A3DDK): Status names the model and says the laptop works over the backup path. Profile switching starts locked. A **path test**, offered at start and in the tray menu, checks in about a minute and a half that switching works on your machine: it reads the current state, changes one setting and puts it back, goes through the four profiles with short processor loads, and restores what it found. An optional step checks the fan curve. When the test passes, switching is unlocked on that machine; the result is a text file on the desktop, and attaching it to your issue helps the next owner of the same model. Fan Boost, the charge limit and the webcam switch are not available on this path; the keyboard backlight works where the model's entry records it (today the GF65 Thin 10UE). Passed so far on a GF65 Thin 10UE ([issue #230](../../../issues/230)), which is a tested model since 18 October 2026, on a GS66 Stealth ([issue #291](../../../issues/291), 27 October 2026; a tested model since 23 November 2026), on a Delta 15 A5EFK ([issue #48](../../../issues/48), 31 October 2026) and on a GE66 Raider 10SF ([issue #303](../../../issues/303), 1 November 2026), both with the fan-curve step passed too, on a GF63 Thin 9SC ([issue #344](../../../issues/344), 11 November 2026; a tested model since 12 November 2026), and on a GS66 Stealth 10UH ([issue #354](../../../issues/354), 15 November 2026, with the fan-curve step passed too; a tested model since 10 December 2026). The fan-curve editor is on where the curve step passed: the GF65 Thin 10UE, the GE66 Raider 10SF, the Delta 15 A5EFK, the GS66 Stealth 10UE / 10UH and, from model database 20270106, the GF63 Thin 9SC ([issue #368](../../../issues/368)).
 
 **Model not on record**, but the blocks answer in the layout GhostDeck knows: the badge says *monitoring only*, Status shows temperatures and fan speeds, and a card at start points to the Report tab. *Report my model* captures the blocks in each scenario of your MSI app, and the model can then be added through the signed model database without waiting for a release.
 
@@ -363,6 +363,20 @@ dies at once is not detected. If you still run
 a version older than v1.42.0, install this one by hand from the releases page: the updater in older
 versions does not verify what it downloads.
 
+## Does GhostDeck install anything on my computer?
+
+No. GhostDeck is a single file. It does not install drivers, services or other programs, and it never asks you to. There is one exception, and it only happens when you press a button.
+
+GhostDeck runs on Microsoft's .NET Desktop Runtime, which most computers already have because other programs installed it. When a GhostDeck update needs a newer .NET version than the one on your computer, the update does not go ahead on its own. GhostDeck shows a card with three choices:
+
+- **Install with .NET** downloads Microsoft's own installer, checks that it is signed by Microsoft, installs .NET and then updates GhostDeck.
+- **Download .NET myself** opens Microsoft's download page. After you install it, press Install again and the update goes through.
+- **Cancel** keeps your current version exactly as it is.
+
+![The card an update shows when it needs a newer .NET, and the card shown if installing .NET did not succeed](images/net_update_cards_sheet.png)
+
+GhostDeck never installs .NET without that click, and never installs anything other than .NET. The details of what is checked before the installer runs are in [TECHNICAL.md §19.10](TECHNICAL.md#1910-ghostdeck-installs-nothing-with-one-exception-a-newer-net-runtime-at-update-time).
+
 ## Print Screen / screenshot tools do nothing while the GhostDeck window is focused
 
 A side effect of running with administrator rights (see the UAC question above). GhostDeck runs elevated, and Windows isolates elevated windows from normal-privilege programs: keys you press while an elevated window has focus are invisible to the helpers that make screenshots happen (the Print Screen → Snipping Tool trigger, clipboard managers, capture hotkeys of other tools). Click the desktop, the taskbar or any other window first and the same key works again - or run your screenshot tool as administrator. The window itself is perfectly capturable; only the key press is being isolated.
@@ -410,6 +424,56 @@ up as time passes. A gap in a line is a reading that was not there: a graphics c
 the laptop itself.
 
 ![History widgets](images/dashboard_history.png)
+
+## What does Status → Disks show? Does watching the writes wear the SSD itself?
+
+Two things. **How much** is written to each physical drive: the rate now, the last hour, today,
+seven days as bars (the arrows move them back a week at a time), the total since the drive was
+new, the drive's own wear figure and what is left of its rated endurance. This part is always on:
+every three seconds GhostDeck reads the counter Windows keeps for the drive, and once an hour the
+drive's health page. And **what** the bytes go to, once you turn on *Track files and programs*:
+the ten programs that wrote most and, drive by drive, the folders and files, for the last hour,
+today, 7 days, 30 days, a year or all time.
+
+The switch is off by default because it starts a listening session on Windows' own events about
+disk writes (ETW, the mechanism the FPS counter uses for frames). Nothing is injected into any
+program, and the names stay on your computer: the history file is not in the weekly statistics,
+not in the model report and not in the diagnostic package, which also leaves out the alert's
+entries and the list of exceptions.
+
+The colours of a day's figure (up to 30 GB, 30 to 100 GB, above) say how much that is, not how
+healthy the drive is. For the drive's health, read its wear figure: the sentence under it says
+how many terabytes are left until that figure reaches 100 %, the maker's rated endurance, which
+is not the day the drive stops.
+
+What it costs: the history is one file of a few hundred kilobytes, written every ten minutes and
+when the app closes; on the author's laptop with tracking on that is about 45 MB a day. Thirty
+days are kept in detail, older days move to a small file per month with folders only. The card
+*Stored data* at the bottom of the view shows what the history takes, deletes it month by month
+and exports a range as CSV.
+
+![Status → Disks](images/disks_view.png)
+
+## Why do the numbers differ from Task Manager?
+
+Task Manager's "I/O write bytes" column counts everything a program sends out, not only what goes to the disk: data passed between programs (pipes, IPC) and network traffic are in it too. A program can show gigabytes there and write almost nothing to the SSD. GhostDeck counts only what reached the disk: the totals come from the drive's own counter, and the list of files and programs comes from Windows' own events about disk writes. If you want to check the totals with a Windows tool, use Performance Monitor's counter "PhysicalDisk > Disk Write Bytes/sec": GhostDeck's totals are that same figure.
+
+## How does the disk write alert work?
+
+It is off until you turn it on in Settings → Automation, and it needs *Track files and programs*,
+because without tracking no program is known. Once a minute GhostDeck adds up what every program
+wrote to each disk in the last hour and since midnight and compares it with two limits (5 GB an
+hour and 20 GB a day unless you change them; 0 turns a limit off). The program furthest above its
+limit is reported once, and not again the same day. When the program behind a file is not known,
+the folder is named instead.
+
+The message says who wrote how much to which disk and names the file written to most. It comes
+as the on-screen message, as a card and as a line in the change history. The card has *Show
+details* (opens Status → Disks) and *Don't alert for this program*; the same exception can be
+made from the ⋯ menu of a row on Status → Disks, or in the settings, where *+ Add* offers the
+programs seen writing in the last thirty days. The alert stops nothing and sends nothing.
+
+![The alert's card](images/disks_alert_card.png)
 
 ## What does GhostDeck send, and why? (anonymous statistics)
 

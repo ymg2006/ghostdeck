@@ -46,7 +46,6 @@ public sealed class TrayContext : ApplicationContext
     private int _switches;
     private PowerLineStatus? _lastPower;
     private MainForm? _main;
-    private readonly List<Image> _menuSwatches = new();
     private SynchronizationContext? _ui;
     private string? _updateUrl;
     private Updater.Result? _updateAvail;      // newer release found by the daily check (Settings Start header chip)
@@ -68,9 +67,11 @@ public sealed class TrayContext : ApplicationContext
     private DateTime? _tempOverSince;          // when CPU/GPU first crossed the thermal-alert threshold
     private DateTime _lastTempAlert = DateTime.MinValue;
     private int _thermalBusy;                  // 1 while a background EC temperature read is in flight
-    private DateTime? _ssdOverSince;           // when the hottest disk first crossed the SSD-alert threshold
+    private readonly Dictionary<string, DateTime> _ssdOverSince = new();   // per disk: the reading (UTC) in which it first crossed the SSD-alert threshold
     private DateTime _lastSsdAlert = DateTime.MinValue;
-    private DateTime _lastSsdSampleAt = DateTime.MinValue;   // gap detection: a pause restarts the dwell
+    private DateTime _ssdReadingAt = DateTime.MinValue;      // the disk reading (UTC) judged last; gap detection: a pause restarts the dwell
+    private int _ssdLimitSeen = -1;                          // the limit the counts above were taken against
+    private string _ssdSetSeen = "";                         // the set of drives of the reading judged last
     private int _ssdBusy;                      // 1 while a background disk-temperature read is in flight
     private ToolStripMenuItem? _coolerItem;
     private OverlayForm? _overlay;             // gaming status overlay (lazy)
@@ -273,10 +274,21 @@ public sealed class TrayContext : ApplicationContext
 
         StartCliServer();
 
+        // Disk writes: the per-disk counters always; the files and programs behind them only with
+        // the user's switch on (Status → Disks). Reads only, on a thread of its own.
+        {
+            // test builds (x.y.90 and up) keep a small log of what the tracking session does
+            var ver = AppVersion().Split('.', '+', '-');
+            DiskWrites.Verbose = ver.Length >= 3 && int.TryParse(ver[2], out int patch) && patch >= 90;
+        }
+        DiskWrites.Alert += a => (_ui ?? SynchronizationContext.Current)?.Post(_ => OnWriteAlert(a), null);
+        ApplyDiskAlert();
+        DiskWrites.Start(_settings.DiskTrackFiles);
+
         // Scene schedule: the active window applies at startup too, AFTER the restore logic
         // above - so a boot inside "work hours" lands in the work scene, and the schedule
         // deliberately outranks the restored profile/curve.
-        CheckSchedule(applyNow: true);
+        if (!AutomationPaused) CheckSchedule(applyNow: true);
     }
 
     // ---------------- CLI pipe server ----------------
@@ -529,11 +541,22 @@ public sealed class TrayContext : ApplicationContext
                     Cycle(ChangeSource.Cli);
                     return CliDone("profile set: " + _current);
                 case CliKind.FanBoost:
-                    SetCoolerBoostState(cmd.Arg == "on");
-                    // optional per-call auto-off (#51): replaces the timer the setter just armed
-                    if (cmd.Arg == "on" && cmd.Arg2.Length > 0 && int.TryParse(cmd.Arg2, out int fbSecs))
+                {
+                    // The answer says what happened, not what was asked: switched, found already in
+                    // that state, or failed with the reason. The time of an auto-off is named only
+                    // when a timer was really set for it.
+                    _boostSwitched = false;
+                    bool boostDone = SetCoolerBoostState(cmd.Arg == "on");
+                    if (!boostDone) return "1|fan boost: " + (_opError ?? Lang.T("log_read_fail"));
+                    string boostText = "fan boost: " + (_boostSwitched ? cmd.Arg : "already " + cmd.Arg);
+                    // optional per-call auto-off (#51): replaces the timer the setter armed; asked for Fan Boost that is already on, it sets the time from now
+                    if (_coolerBoost && cmd.Arg == "on" && cmd.Arg2.Length > 0 && int.TryParse(cmd.Arg2, out int fbSecs))
+                    {
                         ArmBoostTimer(true, fbSecs);
-                    return CliDone("fan boost: " + cmd.Arg + (cmd.Arg2.Length > 0 ? $" (auto-off in {cmd.Arg2} s)" : ""));
+                        boostText += $" (auto-off in {fbSecs} s)";
+                    }
+                    return CliDone(boostText);
+                }
                 case CliKind.Curve:
                     if (_device?.FanCurve is not { } fc) return "1|no fan-curve support on this model";
                     if (cmd.Arg.Equals("auto", StringComparison.OrdinalIgnoreCase)) { ApplyPresetFromTray(null); return CliDone("fan curve: stock"); }
@@ -915,18 +938,9 @@ public sealed class TrayContext : ApplicationContext
 
     // ---------------- menu ----------------
     // Small state indicator for the toggle menu items: a filled accent dot when ON, a dim hollow ring
-    // when OFF — so an inactive toggle still shows a (greyed) marker instead of nothing (discussion #9).
-    private static Image StateDot(bool on)
-    {
-        var bmp = new Bitmap(16, 16);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var r = new Rectangle(3, 3, 9, 9);
-        if (on) { using var b = new SolidBrush(Theme.Accent); g.FillEllipse(b, r); }
-        else { using var p = new Pen(Color.FromArgb(0x6A, 0x70, 0x7C), 1.6f); g.DrawEllipse(p, r); }
-        return bmp;
-    }
-    private static void SetDot(ToolStripMenuItem it, bool on) { var old = it.Image; it.Image = StateDot(on); old?.Dispose(); }
+    // when OFF - so an inactive toggle still shows a (greyed) marker instead of nothing (discussion #9).
+    // Drawn by ThemedMenu in the theme's colours, at the menu's scale.
+    private static void SetDot(ToolStripMenuItem it, bool on) => ThemedMenu.Dot(it, on);
 
     private void BuildMenu()
     {
@@ -936,22 +950,22 @@ public sealed class TrayContext : ApplicationContext
         // disposed strip - that was the "Cannot access a disposed object: ContextMenuStrip"
         // of issue #205.
         var oldMenu = _tray.ContextMenuStrip;
-        var oldSwatches = _menuSwatches.ToArray();
-        _menuSwatches.Clear();
 
-        var menu = new ThemedContextMenu();
-        menu.Items.Add(new ToolStripLabel("GhostDeck") { Font = Dpi.Font("Segoe UI", 9, FontStyle.Bold) });
-        menu.Items.Add(new ToolStripLabel(DeviceDescriptor()) { ForeColor = Color.Gray, Font = Dpi.Font("Segoe UI", 8) });
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(new ToolStripLabel("GhostDeck") { Font = Dpi.Font("Segoe UI", 10, FontStyle.Bold) });
+        var deviceLine = new ToolStripLabel(DeviceDescriptor()) { Font = Dpi.Font("Segoe UI", 9) };
+        ThemedMenu.Tone(deviceLine, MenuTone.Muted);
+        menu.Items.Add(deviceLine);
         menu.Items.Add(new ToolStripSeparator());
 
         if (_firmwareChanged)
         {
             var fw = new ToolStripMenuItem(Lang.T("menu_fw_ack"))
             {
-                ForeColor = Color.FromArgb(0xB0, 0x4A, 0x3A),
-                Font = Dpi.Font("Segoe UI", 9, FontStyle.Bold),
+                Font = Dpi.Font("Segoe UI", 10, FontStyle.Bold),
                 ToolTipText = Lang.T("fw_changed_text"),
             };
+            ThemedMenu.Tone(fw, MenuTone.Warn);
             fw.Click += (_, _) => AcknowledgeFirmware();
             menu.Items.Add(fw);
             menu.Items.Add(new ToolStripSeparator());
@@ -961,9 +975,9 @@ public sealed class TrayContext : ApplicationContext
         {
             var upd = new ToolStripMenuItem(Lang.T("menu_update"))
             {
-                ForeColor = Color.FromArgb(0x2E, 0xA0, 0x43),
-                Font = Dpi.Font("Segoe UI", 9, FontStyle.Bold),
+                Font = Dpi.Font("Segoe UI", 10, FontStyle.Bold),
             };
+            ThemedMenu.Tone(upd, MenuTone.Good);
             upd.Click += (_, _) => OpenUrl(url);
             menu.Items.Add(upd);
             menu.Items.Add(new ToolStripSeparator());
@@ -971,14 +985,12 @@ public sealed class TrayContext : ApplicationContext
 
         foreach (var id in Profiles.Shown)   // the order the user set (discussion #101)
         {
-            var swatch = MakeSwatch(_settings.ColorFor(id));
-            _menuSwatches.Add(swatch);
-            var item = new ToolStripMenuItem(Profiles.Get(id).Label, swatch)
+            var item = new ToolStripMenuItem(Profiles.Get(id).Label)
             {
                 Tag = id,
                 Enabled = Writable,
-                ImageScaling = ToolStripItemImageScaling.None,
             };
+            ThemedMenu.Swatch(item, _settings.ColorFor(id));
             item.Click += (_, _) => SetProfile((ProfileId)item.Tag!, osd: true, ChangeSource.Tray);
             menu.Items.Add(item);
         }
@@ -1193,6 +1205,7 @@ public sealed class TrayContext : ApplicationContext
         exit.Click += (_, _) => ExitApp();
         menu.Items.Add(exit);
 
+        ThemedMenu.Apply(menu);   // theme colours for the strip and every submenu
         _tray.ContextMenuStrip = menu;
         if (_cpuTray != null) _cpuTray.ContextMenuStrip = menu;
         if (_gpuTray != null) _gpuTray.ContextMenuStrip = menu;
@@ -1200,14 +1213,9 @@ public sealed class TrayContext : ApplicationContext
         _tray.MouseClick -= TrayClick;
         _tray.MouseClick += TrayClick;
 
-        void Retire()
-        {
-            oldMenu?.Dispose();
-            foreach (var im in oldSwatches) im.Dispose();
-        }
-        // a strip that is open right now keeps its images until it has closed
-        if (oldMenu is { IsDisposed: false, Visible: true }) oldMenu.Closed += (_, _) => SynchronizationContext.Current?.Post(_ => Retire(), null);
-        else Retire();
+        // a strip that is open right now is released only once it has closed
+        if (oldMenu is { IsDisposed: false, Visible: true }) oldMenu.Closed += (_, _) => SynchronizationContext.Current?.Post(_ => oldMenu.Dispose(), null);
+        else oldMenu?.Dispose();
 
         RebuildJumpList();   // the taskbar list mirrors the menu, so it follows every rebuild
     }
@@ -1370,26 +1378,6 @@ public sealed class TrayContext : ApplicationContext
         if (next != cur) SetKbdLight(next, ChangeSource.Tray);
     }
 
-    // maly kafelek w kolorze profilu (do menu)
-    private static Image MakeSwatch(Color c)
-    {
-        var bmp = new Bitmap(16, 16);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Color.Transparent);
-        var rect = new Rectangle(2, 2, 11, 11);
-        const int d = 6;
-        using var path = new GraphicsPath();
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        using (var b = new SolidBrush(c)) g.FillPath(b, path);
-        using (var pen = new Pen(Color.FromArgb(45, 0, 0, 0))) g.DrawPath(pen, path);
-        return bmp;
-    }
-
     // ---------------- profile ----------------
     // applyCurve=false skips the per-profile curve preset: panic reset wants stock fans, and
     // internal switches that write their own curve right after (fan-curve editor) don't need it.
@@ -1500,6 +1488,7 @@ public sealed class TrayContext : ApplicationContext
     {
         var recipe = EffectiveRecipe(id);
         Ec.Apply(recipe);
+        _fanRestoreDue = null;   // the profile set the fan mode on purpose: a mode still owed from a boost that ended is out of date
         string read;
         try
         {
@@ -1531,7 +1520,7 @@ public sealed class TrayContext : ApplicationContext
         try
         {
             Ec.WriteFanCurve(_device!, p.CpuTemp, p.CpuSpeed, p.GpuTemp, p.GpuSpeed);
-            Ec.SetFanMode(_device!, fc.AdvancedModeValue);
+            Ec.SetFanMode(_device!, fc.AdvancedModeValue); _fanRestoreDue = null;   // a curve set on purpose: a fan mode still owed from a boost that ended is out of date
             Ec.VerifyBackupCurveLater(_device!);   // backup path only: was the table kept? (#352)
             _settings.RecordActiveCurve(name, p.CpuTemp, p.CpuSpeed, p.GpuTemp, p.GpuSpeed);   // (#49)
             ChangeLog.Add(ChangeSource.FanCurve,
@@ -1564,6 +1553,7 @@ public sealed class TrayContext : ApplicationContext
             {
                 byte b = _current == ProfileId.Silent ? _device!.FanSilentValue : (byte)0x0D;
                 if (!_simulate) Ec.SetFanMode(_device!, b);
+                _fanRestoreDue = null;   // the stock fans set on purpose: a fan mode still owed from a boost that ended is out of date
                 _settings.ClearActiveCurve();   // (#49) back to profile fans = nothing to restore
                 ChangeLog.Add(ChangeSource.FanCurve, Lang.T("log_curve_off"), $"{_device!.FanMode:X2}={b:X2}");
                 if (osd) _osd.ShowProfile(OsdPrefix + Lang.T("fc_title"), Lang.T("fc_preset_auto"), _settings.ColorFor(_current));
@@ -1580,7 +1570,7 @@ public sealed class TrayContext : ApplicationContext
             if (!_simulate)
             {
                 Ec.WriteFanCurve(_device!, p.CpuTemp, p.CpuSpeed, p.GpuTemp, p.GpuSpeed);
-                Ec.SetFanMode(_device!, fc.AdvancedModeValue);
+                Ec.SetFanMode(_device!, fc.AdvancedModeValue); _fanRestoreDue = null;   // a curve set on purpose: a fan mode still owed from a boost that ended is out of date
                 Ec.VerifyBackupCurveLater(_device!);
             }
             _settings.RecordActiveCurve(p.Name, p.CpuTemp, p.CpuSpeed, p.GpuTemp, p.GpuSpeed);   // (#49)
@@ -1755,8 +1745,14 @@ public sealed class TrayContext : ApplicationContext
             Step("profile", () => SetProfile(pid, osd: false, source, applyCurve: s.CurvePreset == null));
         if (s.CurvePreset is { } cp)
             Step("fan curve", () => ApplyPresetFromTray(cp.Length == 0 ? null : cp, osd: false));
-        if (s.FanBoost is { } fb && fb != _coolerBoost)
-            Step("fan boost", () => SetCoolerBoostState(fb, osd: false));
+        if (s.FanBoost is { } fb)
+            Step("fan boost", () =>
+            {
+                // the fan key may have changed it since the poll last looked; a controller that
+                // does not answer is a failed step, not "already as asked"
+                if (!RefreshBoostState(out string? why)) { _opError = why ?? Lang.T("log_read_fail"); return; }
+                if (fb != _coolerBoost) SetCoolerBoostState(fb, osd: false);
+            });
         if (s.Turbo is { } tb) Step("turbo", () => SetTurboFromScene(tb, source));
         // Schedule/battery-rule scenes must not defeat an active travel mode: the limit is
         // skipped and the pending revert survives. A scene run by hand is an explicit choice.
@@ -1800,7 +1796,14 @@ public sealed class TrayContext : ApplicationContext
         // scene never shows a card for it, and nothing below waits for it
         if (s.TrueColor is { } tcp) Step("True Color", () => ApplyTrueColor(tcp, source, manual: false));
         if (s.KbdLight is { } kl) Step("keyboard light", () => SetKbdLight(kl, source, osd: false));
-        if (s.Webcam is { } wc && _webcamSupported && wc != _webcamOn) Step("webcam", () => SetWebcamState(wc, source, osd: false));
+        if (s.Webcam is { } wc && _webcamSupported)
+            Step("webcam", () =>
+            {
+                // the camera key may have changed it since the poll last looked; a controller that
+                // does not answer is a failed step, not "already as asked"
+                if (!RefreshWebcamState(out string? why)) { _opError = why ?? Lang.T("log_read_fail"); return; }
+                if (wc != _webcamOn) SetWebcamState(wc, source, osd: false);
+            });
         if (s.Mic is { } mc && Microphone.State() is >= 0 and var mst && (mst == 1) != mc)
             Step("microphone", () => SetMicState(mc, source, osd: false));
         if (s.WinLock is { } wl) Step("Windows key lock", () => SetWinLockState(wl, source, osd: false));
@@ -1837,7 +1840,30 @@ public sealed class TrayContext : ApplicationContext
     // Soft switch = the same EC bit the Fn camera key flips (device drops off the USB bus).
     // The hard block is a separate Settings-only option; while it is on, this switch (and Fn)
     // cannot re-enable the camera, so turning ON warns instead of silently failing.
-    private void ToggleWebcam() => SetWebcamState(!_webcamOn, ChangeSource.Hotkey);
+    private void ToggleWebcam()
+    {
+        // toggle from what the controller holds now, not from the poll's last look; when it cannot
+        // be read there is no direction to toggle to
+        if (!RefreshWebcamState(out string? why)) { ShowReadFailed(why); return; }
+        SetWebcamState(!_webcamOn, ChangeSource.Hotkey);
+    }
+
+    // The camera switch as the controller holds it NOW. The poll follows it with a delay (a few
+    // seconds, more with nothing on screen), so whatever decides on it asks the hardware first.
+    // False = the controller did not answer: the caller must not decide on the remembered state.
+    private bool RefreshWebcamState(out string? why)
+    {
+        why = null;
+        if (_simulate || !_webcamSupported || !Writable || Ec.OnBackupPath) return true;   // nothing to ask
+        try
+        {
+            bool wc;
+            using (Ec.Fresh()) wc = Ec.GetWebcam();
+            if (wc != _webcamOn) { _webcamOn = wc; if (_main is { IsDisposed: false }) _main.RefreshActive(); }
+            return true;
+        }
+        catch (Exception ex) { why = ex.Message; return false; }
+    }
 
     private void SetWebcamState(bool on, ChangeSource source, bool osd = true)
     {
@@ -1896,15 +1922,71 @@ public sealed class TrayContext : ApplicationContext
     }
 
     // ---------------- cooler boost (max fans) ----------------
-    private void ToggleCoolerBoost() => SetCoolerBoostState(!_coolerBoost);
+    private void ToggleCoolerBoost()
+    {
+        // toggle from what the controller holds now, not from the poll's last look; when it cannot
+        // be read there is no direction to toggle to
+        if (!RefreshBoostState(out string? why)) { ShowReadFailed(why); return; }
+        SetCoolerBoostState(!_coolerBoost);
+    }
+
+    // Fan Boost as the controller holds it NOW. The poll follows it with a delay (a few seconds,
+    // more with nothing on screen), so whatever decides or writes on it asks the hardware first.
+    // A change found here is taken up the way the poll takes it up (timer, menu).
+    // False = the controller did not answer: the caller must not decide on the remembered state.
+    private bool RefreshBoostState(out string? why)
+    {
+        why = null;
+        if (_simulate || !Writable || Ec.OnBackupPath) return true;   // nothing to ask: the remembered state is all there is
+        try
+        {
+            bool cb;
+            using (Ec.Fresh()) cb = Ec.GetCoolerBoost(_device!);
+            TakeUpBoost(cb);
+            return true;
+        }
+        catch (Exception ex) { why = ex.Message; return false; }
+    }
+
+    // Fan Boost found in another state than remembered (the fan key, the vendor's app, the
+    // firmware): the auto-off timer follows it (#172), and a boost that ended elsewhere takes the
+    // remembered fan mode with it - that mode belonged to the boost that is over.
+    private void TakeUpBoost(bool cb)
+    {
+        if (cb == _coolerBoost) return;
+        _coolerBoost = cb;
+        if (!cb) _fanBeforeBoost = null;
+        else _fanRestoreDue = null;   // a new boost: a fan mode still owed from the last one is not this one's
+        ArmBoostTimer(cb);
+        UpdateCoolerBoostMenu();
+    }
+
+    private void ShowReadFailed(string? why)
+    {
+        _opError = why ?? Lang.T("log_read_fail");
+        _osd.ShowProfile(OsdPrefix + Lang.T("err"), _opError, Color.Firebrick);
+    }
 
     // (#51) Optional auto-off timer: Fan Boost is the one control users forget to switch back,
     // so it can hand itself back to the profile after N minutes. Started whenever boost goes ON
     // (tray, hotkey, Scenarios brick, CLI) and cancelled on any OFF - including a panic reset.
     private System.Windows.Forms.Timer? _boostTimer;
 
-    private void ArmBoostTimer(bool on, int? overrideSeconds = null)
+    // (roadmap #37) "off once cooled": when Fan Boost went on, and how many readings in a row
+    // have been below the target since.
+    private long _boostOnAt;
+    private int _boostCoolReads;
+    private const int BoostCoolMinMs = 30_000;   // a boost always runs at least this long
+    private const int BoostCoolReadsNeeded = 3;  // three polls in a row, about 10 s
+
+    // keepRetries: the timer is being taken down because its tries ran out while Fan Boost is still
+    // on. The count stays, so the "off once cooled" path does not start its own tries from zero on
+    // the same boost; it is cleared when Fan Boost really changes state.
+    private void ArmBoostTimer(bool on, int? overrideSeconds = null, bool keepRetries = false)
     {
+        _boostOnAt = on ? Environment.TickCount64 : 0;
+        _boostCoolReads = 0;
+        if (!keepRetries) _boostRetries = 0;
         _boostTimer?.Stop();
         _boostTimer?.Dispose();
         _boostTimer = null;
@@ -1917,30 +1999,140 @@ public sealed class TrayContext : ApplicationContext
             // Turning the fans down in the middle of a composed EC operation would change what that
             // operation is measuring or writing. Wait for it instead of dropping the auto-off.
             if (_ecBusy > 0) return;
-            ArmBoostTimer(false);
-            if (_coolerBoost) SetCoolerBoostState(false, auto: true);
+            // off and nothing owed: this timer has no work left (a fan mode still to be put back keeps it going)
+            if (!_coolerBoost && _fanRestoreDue == null) { ArmBoostTimer(false); return; }
+            // Done (switched off, or found already off, the fan mode back): the call disarmed this timer itself.
+            if (SetCoolerBoostState(false, auto: true)) return;
+            // The controller could not be read or written. The auto-off is not dropped: it tries
+            // again every 10 s, for a minute, and then gives up with a line in the history.
+            if (++_boostRetries > BoostRetriesMax)
+            {
+                ArmBoostTimer(false, keepRetries: true);
+                _fanRestoreDue = null;
+                ChangeLog.Add(ChangeSource.CoolerBoost, Lang.T("cooler_boost") + ": " + Lang.T("log_read_fail"), _opError ?? "");
+            }
+            else if (_boostTimer is { } t) t.Interval = 10_000;
         };
         _boostTimer.Start();
     }
 
-    // auto = the boost timer fired (#51); it only changes the on-screen wording.
-    // osd = false lets a scene (#21) flip boost silently under its own single toast.
-    private void SetCoolerBoostState(bool next, bool auto = false, bool osd = true)
+    private int _boostRetries;
+    private bool _boostSwitched;   // set by SetCoolerBoostState when it wrote the bit; cleared by the caller that wants to know
+    private const int BoostRetriesMax = 6;
+    // Fan Boost was switched off but the fan mode could not be written back: the mode still owed.
+    // The automatic paths try it again (the fans may stay at full speed until the mode is written).
+    // It is owed only until something else sets the fan mode: a profile, a curve switched on in
+    // the editor, the stock fans. _fanRestoreMark is how many writes to the fan mode register had
+    // gone through when the mode became owed; a higher count means a newer decision, and the old
+    // mode must not be written over it. Every path that writes the register is covered this way,
+    // also one that failed half way through after the fan mode was already set.
+    private byte? _fanRestoreDue;
+    private int _fanRestoreMark;
+
+    private void DropStaleFanRestore()
     {
-        if (!Writable) { ShowState(); UpdateCoolerBoostMenu(); return; }
+        if (_fanRestoreDue != null && _device != null && Ec.WritesTo(_device.FanMode) != _fanRestoreMark) _fanRestoreDue = null;
+    }
+
+    // (roadmap #37) Fan Boost hands the fans back once the hotter of CPU and GPU has stayed below
+    // the chosen temperature. Called with every hardware reading while the option is on; the
+    // timer above keeps running beside it and stays the upper limit.
+    private void OnBoostCoolSample(HwSnapshot hw)
+    {
+        // a fan mode still owed from a boost that is over: tried again with every reading, up to the same number of tries
+        DropStaleFanRestore();
+        if (!_coolerBoost && _fanRestoreDue != null && Writable && _ecBusy == 0)
+        {
+            if (_boostRetries > BoostRetriesMax)
+            {
+                // given up: the history says so once, with the last reason, so fans left at full speed are not a mystery
+                _fanRestoreDue = null;
+                ChangeLog.Add(ChangeSource.CoolerBoost, Lang.T("cooler_boost") + ": " + Lang.T("log_read_fail"), _opError ?? "");
+                return;
+            }
+            if (!SetCoolerBoostState(false, auto: true, osd: false)) _boostRetries++;
+            return;
+        }
+        int target = _settings.FanBoostUntilTemp;
+        if (target <= 0 || !_coolerBoost || !Writable || _ecBusy > 0) { _boostCoolReads = 0; return; }
+        if (_boostRetries > BoostRetriesMax) return;   // the switch-off failed repeatedly: left to the user until Fan Boost changes state
+        int worst = Math.Max(hw.CpuTemp, hw.GpuTemp);
+        if (worst <= 0) return;                                   // no reading this time
+        if (worst >= target) { _boostCoolReads = 0; return; }
+        if (Environment.TickCount64 - _boostOnAt < BoostCoolMinMs) return;
+        if (++_boostCoolReads < BoostCoolReadsNeeded) return;
+        // The reading that ends the boost is asked from the hardware now: the one that came with
+        // the poll may be a few seconds old, and the laptop may have warmed up again since. One
+        // read of two bytes, only at the moment the condition is met. Not read, or not switched
+        // off: the next reading tries again (the count stays one short of the goal).
+        _boostCoolReads = BoostCoolReadsNeeded - 1;
+        try
+        {
+            using (Ec.Fresh())
+            {
+                var t = Ec.ReadMany(new[] { _device!.CpuTemp, _device!.GpuTemp });
+                worst = Math.Max(t[0], t[1]);
+            }
+        }
+        catch { return; }
+        if (worst <= 0) return;
+        if (worst >= target) { _boostCoolReads = 0; return; }
+        if (!SetCoolerBoostState(false, auto: true, autoText: string.Format(Lang.T("fb_cooled"), worst))) _boostRetries++;
+    }
+
+    // auto = the boost timer fired (#51) or the laptop cooled down (#37); it only changes the
+    // on-screen wording (autoText replaces the timer's line).
+    // osd = false lets a scene (#21) flip boost silently under its own single toast.
+    // True = Fan Boost is in the asked state now (switched, or found there already). False = it
+    // is not known to be: unsupported here, or the controller could not be read or written
+    // (_opError says why). The automatic callers use it to try again.
+    private bool SetCoolerBoostState(bool next, bool auto = false, bool osd = true, string? autoText = null)
+    {
+        autoText ??= Lang.T("fb_auto_off");
+        DropStaleFanRestore();
+        if (!Writable) { ShowState(); UpdateCoolerBoostMenu(); return false; }
         if (next && !auto) Stats.CountUse(_settings, "fanBoost");
         if (Ec.OnBackupPath)   // the Fan Boost register has no slot there
         {
             _opError = Lang.T("backup_na");
             if (osd) _osd.ShowProfile(OsdPrefix + Lang.T("cooler_boost"), Lang.T("backup_na"), Color.Gray);
             UpdateCoolerBoostMenu();
-            return;
+            return false;
         }
-        if (next == _coolerBoost) { UpdateCoolerBoostMenu(); return; }
+        // Decide on the state the controller holds now. An automatic OFF that finds Fan Boost
+        // already switched off elsewhere must not write the fan mode back: the mode may have
+        // been set since (a curve switched on), and re-asserting the old one would undo it.
+        // When the controller does not answer nothing is written: the remembered state may be the
+        // old one, and the fan mode kept from before the boost with it.
+        if (!RefreshBoostState(out string? why))
+        {
+            _opError = why ?? Lang.T("log_read_fail");
+            if (osd && !auto) _osd.ShowProfile(OsdPrefix + Lang.T("err"), _opError, Color.Firebrick);
+            return false;
+        }
+        if (next == _coolerBoost)
+        {
+            // Already off, but the fan mode of the boost that ended could not be written back then: try it now.
+            if (!next && _fanRestoreDue is { } due && !_simulate)
+            {
+                using var _owed = EcBusy();
+                // The look at "has anything set the fan mode since" and the write are one step in Ec:
+                // a profile or a curve applied from another thread cannot land between them.
+                bool written;
+                try { written = Ec.SetFanModeIfUnchanged(_device!, due, _fanRestoreMark); }
+                catch (Exception ex) { _opError = "Fan Boost is off, but the fan mode could not be put back: " + ex.Message; return false; }
+                _fanRestoreDue = null;   // written, or out of date: either way nothing is owed any more
+                if (written) ChangeLog.Add(ChangeSource.CoolerBoost, Lang.T("cooler_boost") + ": " + Lang.T("st_off"), $"{_device!.FanMode:X2}={due:X2}");
+            }
+            UpdateCoolerBoostMenu();
+            return true;
+        }
         using var _ec = EcBusy();
         try
         {
             string read = "(simulate)";
+            string? modeNotBack = null;
+            bool wrote = true;   // did this call change the bit: the setter says so (it reads and writes in one step)
             if (!_simulate)
             {
                 if (next)
@@ -1948,39 +2140,72 @@ public sealed class TrayContext : ApplicationContext
                     // Remember the active fan mode (Silent 0x1D / auto 0x0D / curve 0x8D) so we can
                     // restore it precisely when boost is turned off.
                     try { _fanBeforeBoost = Ec.ReadByte(_device!.FanMode); } catch { _fanBeforeBoost = null; }
-                    Ec.SetCoolerBoost(_device!, true);
+                    _fanRestoreDue = null;
+                    wrote = Ec.SetCoolerBoost(_device!, true);
                 }
                 else
                 {
-                    Ec.SetCoolerBoost(_device!, false);
-                    // Clearing the boost bit alone does not always spin the fans back down on this EC —
-                    // the firmware keeps them at max until the fan mode is re-asserted. Re-write the fan
-                    // byte that was active before boost to hand control back to the profile / curve.
-                    byte fallback = 0x0D;   // auto fan, if the recipe somehow lacks the fan byte
-                    foreach (var (a, v) in _device!.Recipes[_current]) if (a == _device!.FanMode) { fallback = v; break; }
-                    byte restore = _fanBeforeBoost ?? fallback;
-                    try { Ec.SetFanMode(_device!, restore); }
-                    catch (Exception ex) { _opError = "Fan Boost is off, but the fan mode could not be put back: " + ex.Message; }
+                    // The bit is read and cleared in one step. When that step finds Fan Boost off
+                    // already, it ended somewhere else between the look above and now, and the fan
+                    // mode is whatever was set since: it is left alone.
+                    bool cleared = Ec.SetCoolerBoost(_device!, false);
+                    wrote = cleared;
+                    if (cleared)
+                    {
+                        // Clearing the boost bit alone does not always spin the fans back down on this EC —
+                        // the firmware keeps them at max until the fan mode is re-asserted. Re-write the fan
+                        // byte that was active before boost to hand control back to the profile / curve.
+                        byte fallback = 0x0D;   // auto fan, if the recipe somehow lacks the fan byte
+                        foreach (var (a, v) in _device!.Recipes[_current]) if (a == _device!.FanMode) { fallback = v; break; }
+                        byte restore = _fanBeforeBoost ?? fallback;
+                        // noted before the attempt: a setting made by something else while this write was failing counts as "since"
+                        int mark = Ec.WritesTo(_device!.FanMode);
+                        try { Ec.SetFanMode(_device!, restore); _fanRestoreDue = null; }
+                        catch (Exception ex)
+                        {
+                            // half done: the mode is owed, and the call does not report success
+                            _fanRestoreDue = restore;
+                            _fanRestoreMark = mark;
+                            modeNotBack = "Fan Boost is off, but the fan mode could not be put back: " + ex.Message;
+                        }
+                    }
+                    else _fanRestoreDue = null;
                     _fanBeforeBoost = null;
                 }
                 try { read = $"{_device!.CoolerBoost:X2}={Ec.ReadByte(_device!.CoolerBoost):X2} {_device!.FanMode:X2}={Ec.ReadByte(_device!.FanMode):X2}"; }
                 catch { read = Lang.T("log_read_fail"); }
             }
             _coolerBoost = next;
+            // the command line's answer tells "switched" from "already so": only a bit this call changed counts,
+            // not one that something else brought to the asked state between the look above and the write
+            _boostSwitched = wrote;
+            if (modeNotBack != null)
+            {
+                // Fan Boost itself is off (that much is true and shown); the automatic paths keep
+                // their timer and try the fan mode again, a manual switch-off says what is missing.
+                _opError = modeNotBack;
+                ChangeLog.Add(ChangeSource.CoolerBoost, Lang.T("cooler_boost") + ": " + Lang.T("st_off") + "  ·  " + Lang.T("log_read_fail"), read);
+                if (!auto) { ArmBoostTimer(false); if (osd) _osd.ShowProfile(OsdPrefix + Lang.T("err"), modeNotBack, Color.Firebrick); }
+                UpdateCoolerBoostMenu();
+                return false;
+            }
             ArmBoostTimer(next);   // (#51) start the auto-off countdown, or cancel it on OFF
             ChangeLog.Add(ChangeSource.CoolerBoost,
                 Lang.T("cooler_boost") + ": " + (next ? Lang.T("st_on") : Lang.T("st_off"))
-                    + (auto ? "  ·  " + Lang.T("fb_auto_off") : ""),
+                    + (auto ? "  ·  " + autoText : ""),
                 read);
             if (osd) _osd.ShowProfile(OsdPrefix + Lang.T("cooler_boost"),
-                auto ? Lang.T("fb_auto_off") : Lang.T(next ? "cooler_boost_on" : "cooler_boost_off"),
+                auto ? autoText : Lang.T(next ? "cooler_boost_on" : "cooler_boost_off"),
                 next ? Color.FromArgb(0x17, 0xC0, 0xEB) : Color.Gray);
             UpdateCoolerBoostMenu();
+            return true;
         }
         catch (Exception ex)
         {
             _opError = ex.Message;
-            _osd.ShowProfile(OsdPrefix + Lang.T("err"), ex.Message, Color.Firebrick);
+            // an automatic OFF tries again on its own; one message, not one every 10 s
+            if (!auto || _boostRetries == 0) _osd.ShowProfile(OsdPrefix + Lang.T("err"), ex.Message, Color.Firebrick);
+            return false;
         }
     }
 
@@ -2255,7 +2480,7 @@ public sealed class TrayContext : ApplicationContext
                     SetProfile(w, osd: true, ChangeSource.Restore, count: false);
                 TryRestoreCurve();   // after the profile, so its recipe can't overwrite the fan mode
                 if (wantCharge) TryApplyChargeLimit();   // hibernation can drop the EC threshold; same byte again is harmless
-                CheckSchedule();     // last, so a window crossed during sleep outranks the restore
+                if (!AutomationPaused) CheckSchedule();     // last, so a window crossed during sleep outranks the restore
             };
             t.Start();
         }, null);
@@ -2289,7 +2514,7 @@ public sealed class TrayContext : ApplicationContext
         try
         {
             Ec.WriteFanCurve(_device!, s.CurveCpuTemp, s.CurveCpuSpeed, s.CurveGpuTemp, s.CurveGpuSpeed);
-            Ec.SetFanMode(_device!, fc.AdvancedModeValue);
+            Ec.SetFanMode(_device!, fc.AdvancedModeValue); _fanRestoreDue = null;   // a curve set on purpose: a fan mode still owed from a boost that ended is out of date
             Ec.VerifyBackupCurveLater(_device!);
             ChangeLog.Add(ChangeSource.Restore,
                 string.Format(Lang.T("log_curve_restore"), s.CurveName.Length > 0 ? s.CurveName : Lang.T("fc_custom")),
@@ -2356,7 +2581,9 @@ public sealed class TrayContext : ApplicationContext
     // data blocks - temperatures only, everything else stays zero.
     private HwSnapshot ReadHwOrTelemetry()
     {
-        if (Known && Ec.TryReadHw(_device!, out var hw)) return hw;
+        // a display reading: the poll, the overlay and the pages share one hardware read (Ec.Shared)
+        using (Ec.Shared())
+            if (Known && Ec.TryReadHw(_device!, out var hw)) return hw;
         if (_telemetryOnly)
         {
             var t = MsiTelemetry.Read();
@@ -2373,7 +2600,9 @@ public sealed class TrayContext : ApplicationContext
         bool lost = false;
         if (Known)
         {
-            if (!Ec.TryReadHw(_device!, out hw))
+            bool read;
+            using (Ec.Shared()) read = Ec.TryReadHw(_device!, out hw);
+            if (!read)
             {
                 // a refused read keeps the previous sample; a long run of them shows "--" instead
                 if (!Ec.ReadsLost) return null;
@@ -2649,6 +2878,10 @@ public sealed class TrayContext : ApplicationContext
             // apply a just-edited refresh preference right away (no-op when disabled)
             ApplyRefreshForPower(SystemInformation.PowerStatus.PowerLineStatus);
             GameSessions.ApplyLimit(_settings.GameSessionKeep);   // a lowered keep-count trims at once
+            // an imported or restored settings file changes the switch without the user touching it:
+            // the engine follows the setting, so "off" on screen is off in fact
+            DiskWrites.SetTracking(_settings.DiskTrackFiles);
+            ApplyDiskAlert();
         },
         StartReportWizard = OpenReport,
         SetChargeLimit = limit =>
@@ -2663,6 +2896,7 @@ public sealed class TrayContext : ApplicationContext
             if (days <= 0) EndTravel(notify: false);
             else StartTravel(days);
         },
+        PauseAutomation = SetAutomationPause,
         SetAutoSwitch = on =>
         {
             _settings.AutoSwitchEnabled = on;
@@ -2693,6 +2927,8 @@ public sealed class TrayContext : ApplicationContext
         SetMic = on => SetMicState(on, ChangeSource.Panel),
         SetTouchpad = on => SetTouchpadState(on, ChangeSource.Panel),
         OpenScenSettings = () => { OpenMain(MainTab.Settings); _main!.FocusScenVisibility(); },
+        OpenDiskAlertSettings = () => { OpenMain(MainTab.Settings); _main!.FocusDiskAlert(); },
+        DiskAlertChanged = ApplyDiskAlert,
         RunScene = s => ApplyScene(s, ChangeSource.Panel),          // (#21)
         HasFanCurve = () => _device?.FanCurve != null,
         PanicReset = PanicReset,
@@ -3247,12 +3483,21 @@ public sealed class TrayContext : ApplicationContext
     // charts); the thermal alert consumes the same sample when enabled - one read, two features.
     private static readonly TimeSpan ThermalCooldown = TimeSpan.FromMinutes(5);
 
+    // Every EC byte read is a WMI call, and Windows 11 26H2 writes to the registry on each one
+    // (see Ec.Shared). While neither the window nor the overlay is on screen nobody watches the
+    // fans or the switches second by second, so those are asked for less often: fans every second
+    // poll (6 s), switched states (Fan Boost, camera, profile, charge limit) every third (9 s).
+    private const int HiddenFansMs = 5500, HiddenStateMs = 8500;
+    private bool AnythingShown =>
+        OverlayVisible || (_main is { IsDisposed: false, Visible: true } m && m.WindowState != FormWindowState.Minimized);
+
     private void SampleHw()
     {
         if (!Known || _simulate) return;
         if (Interlocked.Exchange(ref _thermalBusy, 1) != 0) return;
         var dev = _device!;
         var ui = _ui;
+        bool shown = AnythingShown;   // read here, on the window thread
         Task.Run(() =>
         {
             // The processor-power trail (the CPU power widget's "trail" look) lives in Perf and
@@ -3264,7 +3509,13 @@ public sealed class TrayContext : ApplicationContext
             try { Perf.Tick(); } catch { }
             try
             {
-                if (!Ec.TryReadHw(dev, out var hw))
+                bool read; HwSnapshot hw;
+                // With nothing of the app on screen the temperatures are still read every poll (the
+                // alert, the tray numbers and "Fan Boost until cooled" follow them), the fans every
+                // second poll and the charge limit every third.
+                using (shown ? Ec.Shared() : Ec.Shared(Ec.SharedMs, HiddenFansMs, HiddenStateMs))
+                    read = Ec.TryReadHw(dev, out hw);
+                if (!read)
                 {
                     // refused read = no history sample this tick. A long run of them would leave
                     // the tray temperatures frozen at their last values: blank them instead.
@@ -3281,8 +3532,12 @@ public sealed class TrayContext : ApplicationContext
                     (short)hw.CpuFan, (short)hw.GpuFan, hw.CpuRpm, hw.GpuRpm, (short)load, _current,
                     (short)FpsMonitor.CurrentFps));
                 if (_settings.TempAlertEnabled) ui?.Post(_ => OnThermalSample(hw), null);
+                // The two below act on the sample (an EC write, a saved setting): one read for a
+                // model entry that was replaced meanwhile (a model-database update) is dropped.
+                if (_settings.FanBoostUntilTemp > 0 && _coolerBoost)
+                    ui?.Post(_ => { if (ReferenceEquals(dev, _device)) OnBoostCoolSample(hw); }, null);
                 if (!Ec.OnBackupPath)   // the charge register has no slot on the backup path
-                    ui?.Post(_ => OnChargeSample(hw.ChargeLimit), null);   // someone else may have moved the threshold
+                    ui?.Post(_ => { if (ReferenceEquals(dev, _device)) OnChargeSample(hw.ChargeLimit); }, null);   // someone else may have moved the threshold
                 if (_settings.TempTrayCpu || _settings.TempTrayGpu || _settings.TempTraySsd)
                 {
                     // hottest disk, as the SSD alert sees it; Disks() caches for 10 s, so this
@@ -3413,8 +3668,28 @@ public sealed class TrayContext : ApplicationContext
             hw.CpuTemp, hw.GpuTemp, _settings.TempAlertDegrees, _settings.TempAlertSeconds);
         // two channels, each the user's choice (Settings → Automation): the on-screen toast, the card
         if (_settings.TempAlertOsd) _osd.ShowProfile(OsdPrefix + Lang.T("ta_alert_title"), text, Theme.Red, minSeconds: 5);
-        if (_settings.TempAlertCard) ShowCard("//THERMAL", Lang.T("ta_alert_title"), text);
+        if (_settings.TempAlertCard) ShowThermalCard(text);
         ChangeLog.Add(ChangeSource.Thermal, text);
+    }
+
+    // (roadmap #50) The temperature card offers the two things that cool the laptop, each only
+    // where it applies: Fan Boost (not on the backup path, not already on) and the Silent
+    // profile (unless it is the active one). Both act as a click on the tray
+    // menu would; the corner cross only closes the card. Without either, the card is the plain
+    // acknowledge-only message.
+    private void ShowThermalCard(string text)
+    {
+        bool canBoost = Writable && !Ec.OnBackupPath && !_coolerBoost;
+        bool canSilent = Writable && _current != ProfileId.Silent;
+        void Boost() { if (RefreshBoostState(out _) && _coolerBoost) return; SetCoolerBoostState(true); }   // unread: the call asks again and reports it
+        void Silent() { if (_current != ProfileId.Silent) SetProfile(ProfileId.Silent, osd: true, ChangeSource.Thermal); }
+        string title = Lang.T("ta_alert_title");
+        GhostCardForm dlg =
+            canBoost && canSilent ? new GhostCardForm("//THERMAL", title, text, Lang.T("ta_btn_boost"), Lang.T("ta_btn_silent"), Boost) { Quiet = true, LaterAction = Silent }
+            : canBoost ? new GhostCardForm("//THERMAL", title, text, Lang.T("ta_btn_boost"), Lang.T("fw_dlg_later"), Boost) { Quiet = true }
+            : canSilent ? new GhostCardForm("//THERMAL", title, text, Lang.T("ta_btn_silent"), Lang.T("fw_dlg_later"), Silent) { Quiet = true }
+            : new GhostCardForm("//THERMAL", title, text, Lang.T("gen_ok"), "", () => { }) { Quiet = true };
+        dlg.Show();
     }
 
     // ---------------- SSD temperature alert ----------------
@@ -3425,17 +3700,16 @@ public sealed class TrayContext : ApplicationContext
 
     private void SampleSsd()
     {
-        if (!_settings.SsdAlertEnabled) { _ssdOverSince = null; return; }
+        if (!_settings.SsdAlertEnabled) { _ssdOverSince.Clear(); return; }
         if (Interlocked.Exchange(ref _ssdBusy, 1) != 0) return;
         var ui = _ui;
         Task.Run(() =>
         {
             try
             {
-                string name = ""; int max = -1;
-                foreach (var d in Perf.Disks())
-                    if (d.TempC > max) { max = d.TempC; name = d.Name; }
-                if (max > 0) ui?.Post(_ => OnSsdSample(name, max), null);
+                // the list and the time it was read, as one object; several polls share one reading
+                var reading = Perf.DisksReading();
+                ui?.Post(_ => OnSsdSample(reading), null);
             }
             catch { }
             finally { Interlocked.Exchange(ref _ssdBusy, 0); }
@@ -3480,23 +3754,104 @@ public sealed class TrayContext : ApplicationContext
         ShowCard("//CHARGE", Lang.T("charge_ext_title"), text);
     }
 
-    private void OnSsdSample(string name, int temp)
+    private void OnSsdSample(Perf.DiskReading reading)
     {
         if (!_settings.SsdAlertEnabled) return;
-        var now = DateTime.Now;
-        // A gap in samples (sleep, the toggle off and on, drives briefly not reporting)
+        // The dwell is counted between READINGS of the disks, not between polls: the same reading
+        // arrives with several polls (the list is refreshed every 10 s, 20 s with nothing on
+        // screen), and the alert needs one taken at least 30 s after the first hot one.
+        if (reading.At <= _ssdReadingAt) return;   // judged already (or an older one arriving late)
+        // A gap between readings (sleep, the toggle off and on) or a query that did not answer
         // restarts the dwell - a stale start time would let a single hot blip alert instantly.
-        if (now - _lastSsdSampleAt > TimeSpan.FromSeconds(60)) _ssdOverSince = null;
-        _lastSsdSampleAt = now;
-        if (temp < _settings.SsdAlertDegrees) { _ssdOverSince = null; return; }
-        _ssdOverSince ??= now;
-        if ((now - _ssdOverSince.Value).TotalSeconds < SsdAlertDwellSeconds) return;
+        if (!reading.Ok || (reading.At - _ssdReadingAt).TotalSeconds > 60) _ssdOverSince.Clear();
+        _ssdReadingAt = reading.At;
+        int limit = _settings.SsdAlertDegrees;
+        // A drive is followed by Windows' own object id, so another drive of the same model that
+        // took its place under the same number does not inherit its time above the limit. Without
+        // an id only number, name and size are left; then any change in the set of drives starts
+        // every count over, and so does a change of the limit itself.
+        static string Key(Perf.DiskInfo d) => d.Uid.Length > 0 ? d.Uid : d.Index + ":" + d.Name + ":" + d.SizeGb.ToString("F0");
+        string set = string.Join("|", reading.List.Select(Key).OrderBy(k => k, StringComparer.Ordinal));
+        if (limit != _ssdLimitSeen || (set != _ssdSetSeen && reading.List.Any(d => d.Uid.Length == 0))) _ssdOverSince.Clear();
+        _ssdLimitSeen = limit; _ssdSetSeen = set;
+        // Each drive has its own dwell: one that cooled, reports no temperature or is gone from
+        // this reading starts over, and two drives each hot for a moment do not add up.
+        foreach (var k in _ssdOverSince.Keys.ToList())
+            if (!reading.List.Any(d => d.TempC >= limit && Key(d) == k)) _ssdOverSince.Remove(k);
+        string name = ""; int temp = -1;
+        foreach (var d in reading.List)
+        {
+            if (d.TempC < limit) continue;
+            if (!_ssdOverSince.TryGetValue(Key(d), out var since)) { _ssdOverSince[Key(d)] = reading.At; continue; }
+            if ((reading.At - since).TotalSeconds >= SsdAlertDwellSeconds && d.TempC > temp) { temp = d.TempC; name = d.Name; }
+        }
+        if (temp < 0) return;
+        var now = DateTime.Now;
         if (now - _lastSsdAlert < ThermalCooldown) return;
         _lastSsdAlert = now;
         string text = string.Format(Lang.T("ssd_alert_text"), name, temp, _settings.SsdAlertDegrees);
         if (_settings.SsdAlertOsd) _osd.ShowProfile(OsdPrefix + Lang.T("ssd_alert_title"), text, Theme.Red, minSeconds: 5);
         if (_settings.SsdAlertCard) ShowCard("//SSD", Lang.T("ssd_alert_title"), text);
         ChangeLog.Add(ChangeSource.Thermal, text);
+    }
+
+    // ---------------- disk write alert ----------------
+    // The engine (Core/DiskWrites.cs) compares every program's writes of the last hour and of
+    // today with the two limits, once a minute while files are tracked, and reports one program
+    // (or, where the program is not known, one folder) at most once a day. Here the report becomes
+    // what the user chose in Settings → Automation: the on-screen message, the card, and always a
+    // line in the change history. Nothing is stopped and nothing leaves the computer.
+    private void ApplyDiskAlert() =>
+        DiskWrites.SetAlert(_settings.DiskAlertEnabled, _settings.DiskAlertHourGb * 1_000_000_000L, _settings.DiskAlertDayGb * 1_000_000_000L, _settings.DiskAlertSkip);
+
+    private void OnWriteAlert(DiskWrites.WriteAlert a)
+    {
+        if (!_settings.DiskAlertEnabled) return;
+        if (DiskWrites.AlertSkipped(_settings.DiskAlertSkip, a.Subject, a.Folder)) return;   // put on the list since the engine looked
+        string text = StatusPage.DiskAlertText(a);
+        if (_settings.DiskAlertOsd) _osd.ShowProfile(OsdPrefix + Lang.T("da_title"), text, Theme.Amber, minSeconds: 5);
+        if (_settings.DiskAlertCard)
+        {
+            _diskAlertWaiting.Enqueue((a, DateTime.Now));
+            ShowNextDiskAlertCard();
+        }
+        ChangeLog.Add(ChangeSource.Disk, text, a.Path.Length > 1 ? a.Path : "");
+    }
+
+    // One card of the disk write alert at a time. Alerts can follow each other a minute apart (the
+    // alert switched on late in a day of heavy writing), and cards opened at the same spot would
+    // lie on top of each other, the first one hidden. A card that waited says the time of its alert.
+    private readonly Queue<(DiskWrites.WriteAlert Alert, DateTime At)> _diskAlertWaiting = new();
+    private GhostCardForm? _diskAlertCard;
+
+    private void ShowNextDiskAlertCard()
+    {
+        if (_diskAlertCard is { IsDisposed: false }) return;
+        while (_diskAlertWaiting.Count > 0)
+        {
+            var (a, at) = _diskAlertWaiting.Dequeue();
+            if (!_settings.DiskAlertEnabled || !_settings.DiskAlertCard) { _diskAlertWaiting.Clear(); return; }   // switched off while cards waited
+            if (DiskWrites.AlertSkipped(_settings.DiskAlertSkip, a.Subject, a.Folder)) continue;                 // put on the list while it waited
+            // the card names the file written to most, opens the list, or puts the program on the list of exceptions
+            void Details() { OpenMain(MainTab.Status); if (_main is { IsDisposed: false }) _main.ShowStatusDisks(); }
+            string when = (DateTime.Now - at).TotalMinutes >= 2 ? at.ToShortTimeString() : "";
+            var card = StatusPage.DiskAlertCard(a, Details, () => SkipDiskAlert(a.Subject, a.Folder), when);
+            _diskAlertCard = card;
+            // the next card comes once this one's closing is over, not from inside it
+            card.FormClosed += (_, _) => { _diskAlertCard = null; (_ui ?? SynchronizationContext.Current)?.Post(_ => ShowNextDiskAlertCard(), null); };
+            card.Show();
+            return;
+        }
+    }
+
+    /// <summary>Puts a program (by name) or a folder (by path) on the list the disk write alert leaves alone.</summary>
+    private void SkipDiskAlert(string subject, bool folder)
+    {
+        if (DiskWrites.AlertSkipped(_settings.DiskAlertSkip, subject, folder)) return;
+        _settings.DiskAlertSkip.Add(subject);
+        _settings.Save();
+        ApplyDiskAlert();
+        if (_main is { IsDisposed: false }) _main.RefreshActive();
     }
 
     // ---------------- display refresh-rate switch (AC/battery, discussion #18) ----------------
@@ -3589,6 +3944,42 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    // ---------------- automation pause (roadmap #75) ----------------
+    // The scene schedule and the battery rules do nothing until a chosen moment and come back on
+    // their own: "on holiday until the 24th" without switching every rule off and on again. The
+    // AC / battery profile switch, the alerts and travel mode are not part of it.
+    private bool AutomationPaused => _settings.AutomationPausedUntil > DateTime.Now;
+
+    private static string PauseStamp(DateTime t) => t.ToShortDateString() + " " + t.ToShortTimeString();
+
+    private void SetAutomationPause(DateTime until)
+    {
+        if (until > DateTime.Now)
+        {
+            _settings.AutomationPausedUntil = until;
+            _settings.Save();
+            ChangeLog.Add(ChangeSource.Schedule, string.Format(Lang.T("log_ap_on"), PauseStamp(until)));
+        }
+        else if (_settings.AutomationPausedUntil != DateTime.MinValue) EndAutomationPause(byUser: true);
+    }
+
+    private void EndAutomationPause(bool byUser)
+    {
+        _settings.AutomationPausedUntil = DateTime.MinValue;
+        _settings.Save();
+        _lastBattPct = -1;   // the battery rules take a fresh baseline: a threshold crossed during the pause does not fire late
+        ChangeLog.Add(ChangeSource.Schedule, Lang.T("log_ap_end"));
+        if (!byUser) ShowCard("//AUTOMATION", Lang.T("ap_grp"), Lang.T("log_ap_end"));
+        CheckSchedule(applyNow: true);   // the schedule window that is running now comes into force, as at startup
+        if (_main is { IsDisposed: false }) _main.RefreshActive();
+    }
+
+    private void CheckAutomationPause()
+    {
+        if (_settings.AutomationPausedUntil != DateTime.MinValue && DateTime.Now >= _settings.AutomationPausedUntil)
+            EndAutomationPause(byUser: false);
+    }
+
     private void RunBatteryAction(string action)
     {
         if (!AutoWritable) return;                      // automatic write - firmware guard applies
@@ -3610,6 +4001,7 @@ public sealed class TrayContext : ApplicationContext
         // Windows is going down: WMI already refuses every call, so stop polling the EC for good.
         if (AppLifecycle.ShuttingDown) { _poll.Stop(); return; }
 
+        Perf.NothingShown = !AnythingShown;   // the disk list is asked for less often then
         SampleHw();   // reads only; also works on non-writable (Experimental locked) models
         SampleSsd();  // reads only; storage APIs, so it works even on unrecognised firmware
         UpdateTrayText();   // battery-time suffix follows discharge state (#15)
@@ -3632,8 +4024,12 @@ public sealed class TrayContext : ApplicationContext
         }
 
         CheckTravelMode();     // travel date passed -> previous charge limit comes back
-        CheckBatteryRules();   // both engines gate their own writes (AutoWritable inside)
-        if (Environment.TickCount64 >= _scheduleHoldUntil) CheckSchedule();
+        CheckAutomationPause();   // pause time passed -> the two engines below act again
+        if (!AutomationPaused)
+        {
+            CheckBatteryRules();   // both engines gate their own writes (AutoWritable inside)
+            if (Environment.TickCount64 >= _scheduleHoldUntil) CheckSchedule();
+        }
 
         if (Ec.OnBackupPath)
         {
@@ -3647,15 +4043,20 @@ public sealed class TrayContext : ApplicationContext
         try
         {
             // Cooler Boost may be toggled elsewhere (or cleared by the firmware) — keep the menu in sync.
-            bool cb = Ec.GetCoolerBoost(_device!);
+            // These reads only follow a state; inside Ec.Shared they ride on a hardware read another
+            // reader made in the last seconds instead of asking again.
+            int age = AnythingShown ? Ec.SharedMs : HiddenStateMs;
+            bool cb;
+            using (Ec.Shared(age)) cb = Ec.GetCoolerBoost(_device!);
             // (#172) Turned on by the laptop's own fan key or by MSI's app: the auto-off timer is the
             // user's rule for Fan Boost as such, so it starts here too (and stops when it goes off).
-            if (cb != _coolerBoost) { _coolerBoost = cb; ArmBoostTimer(cb); UpdateCoolerBoostMenu(); }
+            TakeUpBoost(cb);
 
             // (#27) The Fn camera key flips the same EC bit — keep the Scenarios brick in sync.
             if (_webcamSupported)
             {
-                bool wc = Ec.GetWebcam();
+                bool wc;
+                using (Ec.Shared(age)) wc = Ec.GetWebcam();
                 if (wc != _webcamOn) { _webcamOn = wc; if (_main is { IsDisposed: false }) _main.RefreshActive(); }
             }
 
@@ -3666,10 +4067,24 @@ public sealed class TrayContext : ApplicationContext
 
     private void SyncProfileFromEc()
     {
-        // While a custom fan curve runs (Advanced fan mode) the fan byte no longer tells
-        // Silent from Balanced, so don't re-detect — keep the profile the user chose.
-        if (Ec.ReadByte(_device!.FanMode) == 0x8D) return;
-        var actual = Ec.GetCurrent(_device!);
+        ProfileId actual;
+        using (Ec.Shared(AnythingShown ? Ec.SharedMs : HiddenStateMs))
+        {
+            // While a custom fan curve runs (Advanced fan mode) the fan byte no longer tells
+            // Silent from Balanced, so don't re-detect — keep the profile the user chose.
+            if (Ec.ReadByte(_device!.FanMode) == 0x8D) return;
+            actual = Ec.GetCurrent(_device!);
+        }
+        if (actual != _current)
+        {
+            // A change is taken up only when the hardware says so NOW: the bytes above may be of
+            // different ages (one refreshed by another reader, the other remembered), and a profile
+            // put together from an old half and a new half would be logged as a change that never was.
+            // Both bytes in one go, and a read that fails is no answer: "Balanced" standing in for
+            // a failed read would be logged as a change.
+            using (Ec.Fresh())
+                if (!Ec.TryGetCurrent(_device!, out actual, out byte fanNow) || fanNow == 0x8D) return;
+        }
         if (actual != _current)
         {
             ChangeLog.Add(ChangeSource.ExternalSync,
@@ -3703,6 +4118,7 @@ public sealed class TrayContext : ApplicationContext
         _winLock.Dispose();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         FpsMonitor.Shutdown();   // stop the ETW session (also flushes an open game session)
+        DiskWrites.Stop();       // its kernel session must not outlive the app; the history file is written here
         _tray.Visible = false;
         _hotkeys.Dispose();
         // A power test restores the controller on a background thread; ExitThread would kill it
